@@ -75,7 +75,6 @@ import urllib.request
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock, Semaphore, Thread
-from concurrent.futures import ThreadPoolExecutor
 
 try:  # single guarded import: every UI helper resolves curses from here
     import curses
@@ -86,7 +85,7 @@ except ImportError:  # platform without curses -> main() degrades to serve
 # CHANGELOG and the git tag all derive from this one line. MAJOR.MINOR.PATCH per
 # semver.org: MAJOR on a breaking client contract, MINOR on backward-compatible
 # features, PATCH on fixes.
-__version__ = "1.9.5"
+__version__ = "1.9.6"
 
 HOME = os.path.expanduser("~")
 MR_HOME = os.path.join(HOME, ".minimalrouter")
@@ -1535,8 +1534,44 @@ def probe_row(r):
     return ok, ms, err
 
 
+def _run_parallel(fn, items, workers):
+    """Run fn over items with at most `workers` DAEMON threads; return results
+    in item order.
+
+    Daemon threads matter here: ThreadPoolExecutor workers are non-daemon and
+    concurrent.futures joins them in its interpreter-shutdown hook, so quitting
+    the dashboard while boot probes were still blocked on slow upstreams kept
+    the process alive 27-57s AFTER the UI had exited (measured 2026-12-01).
+    Bounded concurrency is unchanged; the exit tax is gone.
+    """
+    items = list(items)
+    if not items:
+        return []
+    results = [None] * len(items)
+    sem = Semaphore(max(1, int(workers)))
+    first_error = []
+
+    def run(i, item):
+        with sem:
+            try:
+                results[i] = fn(item)
+            except BaseException as e:  # executor semantics: raise after join
+                if not first_error:
+                    first_error.append(e)
+
+    threads = [Thread(target=run, args=(i, it), daemon=True)
+               for i, it in enumerate(items)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if first_error:
+        raise first_error[0]
+    return results
+
+
 def probe_all(reason="boot"):
-    """Probe every enabled row with bounded concurrency (ThreadPoolExecutor)."""
+    """Probe every enabled row with bounded daemon-thread concurrency."""
     try:
         rows = [r for r in enabled_rows() if not r.get("disabled")]
     except Exception:
@@ -1557,8 +1592,7 @@ def probe_all(reason="boot"):
                 PROBE_PROGRESS["done"] += 1
 
     try:
-        with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as ex:
-            list(ex.map(one, rows))
+        _run_parallel(one, rows, PROBE_WORKERS)
     except Exception as e:
         log("PROBE pool error: %s" % e)
     with PROBE_LOCK:
@@ -1587,8 +1621,7 @@ def learn_catalogs():
             log("CATALOG %s failed: %s" % (b, e))
             return 0
 
-    with ThreadPoolExecutor(max_workers=min(PROBE_WORKERS, len(items) or 1)) as ex:
-        n_ids = sum(ex.map(one, items))
+    n_ids = sum(_run_parallel(one, items, min(PROBE_WORKERS, len(items) or 1)))
     log("CATALOG learn %d bases, %d ids, %d context windows known"
         % (len(bases), n_ids, len(RUNTIME_CW)))
     return len(bases), n_ids
@@ -1713,6 +1746,7 @@ def anthropic_to_openai(body):
             msgs.append({"role": role, "content": parts})
         else:
             msgs.append({"role": role, "content": "".join(texts)})
+    out["model"] = body.get("model", "")
     out["messages"] = msgs
     if body.get("max_tokens") is not None:
         out["max_tokens"] = int(body["max_tokens"])
@@ -4054,6 +4088,19 @@ def doctor(fix=False, as_json=False, coverage=False):
             % ", ".join(orphan),
             "a registry PRESET is not a profile: create it first with "
             "`minimalrouter oauth add <id>`")
+    # oauth_rows() materializes a row per profile model, so a profile with a
+    # models list IS in the routing pool even when no FILE row names it. A
+    # diagnostic that only counted file rows called a dead credential harmless
+    # while its rows were serving (or failing) live — measured 2026-12-01.
+    pool_n = {}
+    for pid, spec in profiles.items():
+        n = 0
+        for m in spec.get("models") or []:
+            mid = m if isinstance(m, str) else (m or {}).get("model", "")
+            if mid:
+                n += 1
+        if n:
+            pool_n[pid] = n
     for pid in sorted(set(list(profiles) + list(auth))):
         tok = auth.get(pid) or {}
         acc = tok.get("access_token")
@@ -4066,6 +4113,14 @@ def doctor(fix=False, as_json=False, coverage=False):
                     "profile created, never signed in, and a row uses it — "
                     "that row cannot serve",
                     "minimalrouter oauth %s" % pid)
+            elif pid in pool_n:
+                add("WARN", "oauth:%s" % pid,
+                    "profile created, never signed in — its %d model row(s) "
+                    "are in the pool with no credential" % pool_n[pid],
+                    "those rows serve only if the upstream allows anonymous "
+                    "access; sign in with `minimalrouter oauth %s` to "
+                    "authenticate them, or remove the profile with "
+                    "`minimalrouter oauth rm %s`" % (pid, pid))
             elif pid in profiles:
                 add("WARN", "oauth:%s" % pid,
                     "profile created, never signed in (no row uses it)",
@@ -4087,6 +4142,18 @@ def doctor(fix=False, as_json=False, coverage=False):
                 add("FAIL", "oauth:%s" % pid,
                     "%s and a row depends on it — that row cannot serve" % dead,
                     how)
+            elif pid in pool_n:
+                if can_renew:
+                    add("WARN", "oauth:%s" % pid,
+                        "%s; its %d model row(s) refresh on next use"
+                        % (dead, pool_n[pid]),
+                        "minimalrouter refresh %s   (or let the next request "
+                        "renew it)" % pid)
+                else:
+                    add("FAIL", "oauth:%s" % pid,
+                        "%s with no refresh path; its %d model row(s) cannot "
+                        "authenticate — only interactive sign-in heals it"
+                        % (dead, pool_n[pid]), how)
             else:
                 add("WARN", "oauth:%s" % pid,
                     "%s, but no row uses it (nothing breaks today)" % dead,
@@ -4099,6 +4166,20 @@ def doctor(fix=False, as_json=False, coverage=False):
                     "expires in %d min and a row depends on it" % mins,
                     "minimalrouter refresh %s   (before it 401s mid-request)"
                     % pid)
+            elif pid in pool_n:
+                if can_renew:
+                    add("WARN", "oauth:%s" % pid,
+                        "expires in %d min; its %d model row(s) refresh on use"
+                        % (mins, pool_n[pid]),
+                        "minimalrouter refresh %s   (or let the next request "
+                        "renew it)" % pid)
+                else:
+                    add("WARN", "oauth:%s" % pid,
+                        "expires in %d min and its %d model row(s) depend on "
+                        "it — only interactive sign-in renews it"
+                        % (mins, pool_n[pid]),
+                        "minimalrouter oauth %s   (before it 401s mid-request)"
+                        % pid)
             else:
                 add("OK", "oauth:%s" % pid,
                     "connected, %d min left (no row uses it)" % mins)
@@ -4115,6 +4196,12 @@ def doctor(fix=False, as_json=False, coverage=False):
             # profile the expiry line above already says everything.
             add("WARN", "oauth:%s" % pid,
                 "no refresh path stored and a row depends on it",
+                "when this token dies, only an interactive `oauth %s` heals it"
+                % pid)
+        elif not can_renew and exp and exp > now and pid in pool_n:
+            add("WARN", "oauth:%s" % pid,
+                "no refresh path stored and its %d model row(s) depend on it"
+                % pool_n[pid],
                 "when this token dies, only an interactive `oauth %s` heals it"
                 % pid)
 

@@ -1255,6 +1255,58 @@ class TestDoctor(unittest.TestCase):
         self.assertEqual(code, 0, "unused hygiene must not fail the exit code")
         self.assertTrue(data["healthy"])
 
+    def test_expired_token_backing_pool_rows_is_a_failure(self):
+        """oauth_rows() materializes a row per profile model, so an expired
+        token with NO refresh path breaks those rows even when no FILE row
+        names the profile. Doctor must count them (2026-12-01 defect: it said
+        'no row uses it' while the rows were live in the pool)."""
+        self.healthy_install(rows=[{"name": "api-row", "base": "https://a/v1",
+                                    "model": "m", "key": "k"}])
+        json.dump({"nous": {"label": "Nous", "class": "oauth",
+                            "models": ["m1", "m2"]}},
+                  open(mr.OAUTH_PROFILES_PATH, "w"))
+        json.dump({"nous": {"access_token": "a",
+                            "expires_at": time.time() - 10}},
+                  open(mr.OAUTH_PATH, "w"))
+        code, data = self.run_doctor()
+        self.assertIn("oauth:nous", self.names(data, "FAIL"))
+        blob = self.text(data, "FAIL")
+        self.assertIn("2 model row(s)", blob)
+        self.assertIn("cannot authenticate", blob)
+        self.assertEqual(code, 1)
+
+    def test_expired_pool_token_with_a_refresh_path_is_a_warning(self):
+        """A renewable token heals on the next use, so it is not a failure."""
+        self.healthy_install(rows=[{"name": "api-row", "base": "https://a/v1",
+                                    "model": "m", "key": "k"}])
+        json.dump({"nous": {"label": "Nous", "refresh_url": "https://r",
+                            "models": ["m1"]}},
+                  open(mr.OAUTH_PROFILES_PATH, "w"))
+        json.dump({"nous": {"access_token": "a", "refresh_token": "r",
+                            "expires_at": time.time() - 10}},
+                  open(mr.OAUTH_PATH, "w"))
+        code, data = self.run_doctor()
+        self.assertNotIn("oauth:nous", self.names(data, "FAIL"))
+        self.assertIn("oauth:nous", self.names(data, "WARN"))
+        self.assertIn("refresh on next use", self.text(data, "WARN"))
+        self.assertEqual(code, 0)
+
+    def test_unsigned_profile_with_pool_rows_is_a_warning(self):
+        """kilocode's shape: never signed in, but its model rows are in the
+        pool (serving anonymously today). Warn, do not claim 'no row uses it'."""
+        self.healthy_install(rows=[{"name": "api-row", "base": "https://a/v1",
+                                    "model": "m", "key": "k"}])
+        json.dump({}, open(mr.OAUTH_PATH, "w"))
+        json.dump({"kilocode": {"label": "Kilo", "class": "oauth",
+                                "models": ["k1", "k2", "k3"]}},
+                  open(mr.OAUTH_PROFILES_PATH, "w"))
+        code, data = self.run_doctor()
+        self.assertIn("oauth:kilocode", self.names(data, "WARN"))
+        blob = self.text(data, "WARN")
+        self.assertIn("3 model row(s)", blob)
+        self.assertIn("no credential", blob)
+        self.assertEqual(code, 0)
+
     def test_near_expiry_behind_a_row_is_a_warning(self):
         self.healthy_install(rows=[
             {"name": "nous-row", "base": "https://b/v1", "model": "m",
@@ -2739,6 +2791,7 @@ class TestPoolLearnsEndToEnd(unittest.TestCase):
         self.assertEqual(oa["messages"][3]["tool_call_id"], "toolu_1")
         self.assertEqual(oa["tools"][0]["function"]["name"], "read")
         self.assertEqual(oa["tool_choice"], "auto")
+        self.assertEqual(oa["model"], "m")
         self.assertFalse(oa["stream"])
 
     def test_anthropic_response_translation_maps_tool_calls(self):
@@ -2759,6 +2812,19 @@ class TestPoolLearnsEndToEnd(unittest.TestCase):
     def test_v1_messages_endpoint_translates_a_tool_call(self):
         class H(BaseHTTPRequestHandler):
             def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                req = json.loads(self.rfile.read(n) or b"{}")
+                if not req.get("model"):
+                    # Strict upstreams (e.g. Groq) 400 a body without `model`;
+                    # the shim must forward it or this endpoint cannot serve.
+                    err = json.dumps({"error": {"message":
+                        "'model' : property 'model' is missing"}}).encode()
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
                 data = {"id": "chatcmpl-1", "choices": [{
                     "message": {"role": "assistant", "content": None,
                                 "tool_calls": [{"id": "call_1", "type": "function",

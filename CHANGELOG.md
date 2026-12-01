@@ -12,6 +12,34 @@ OpenAI-compatible request/response shape, the endpoint, or the install command);
 for backward-compatible features (new providers, classes, dashboard capability, CLI verbs);
 **PATCH** for fixes only.
 
+## [1.9.6] — 2026-12-01
+
+### Fixed
+
+- **The Anthropic shim forwards `model`.** `anthropic_to_openai()` built the
+  upstream body without `model`, so `/v1/messages` worked only on upstreams
+  that tolerate a missing model and answered 502 on strict ones (Groq 400
+  `'model' : property 'model' is missing`). Verified live on both the
+  non-stream and stream paths: 200 with Anthropic `content`/`stop_reason`.
+- **Quit no longer hangs the terminal.** Boot probes ran on ThreadPoolExecutor
+  workers, which `concurrent.futures` joins at interpreter shutdown — quitting
+  the dashboard while probes were still blocked on slow upstreams kept the
+  process alive 27–57 s after the UI had exited. Probe and catalog work now
+  run on bounded daemon threads; measured 0.68 s from `q` to process exit.
+- **Doctor counts profile-materialized rows.** A profile with a `models` list
+  contributes rows to the pool via `oauth_rows()`, but the OAuth checks only
+  looked at file rows and reported "no row uses it (nothing breaks today)"
+  while those rows were live. An expired token with no refresh path is now a
+  FAIL naming how many model rows it breaks; a renewable one is a WARN (it
+  refreshes on next use); an unsigned profile with pool rows warns instead of
+  claiming it is unused.
+
+### Tests
+
+- The shim endpoint test's fake upstream now rejects a body without `model`,
+  and the converter test asserts the field; three doctor tests pin the
+  pool-aware severities.
+
 ## [1.9.5] — 2026-11-26
 
 ### Fixed
