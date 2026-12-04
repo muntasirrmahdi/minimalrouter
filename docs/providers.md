@@ -152,6 +152,19 @@ a one-time `--login` and `--serve`; the free path needs session admission + agen
 routes. Without login it answers an honest "not logged in" error, which the router
 now propagates verbatim in the failure envelope.
 
+**`freepi` (freepi.ai).** API class via the registry preset — paste the JWT the
+`free-pi` CLI stores at `~/.free-pi/agent/credentials.json` (field `token`) as the
+row key; it lives 90 days with no refresh token, so re-login via the CLI on expiry.
+Plain Bearer requests serve with no client gate (verified 2026-12-04). The free
+rows are Particle-1, DeepSeek V4.1 Flash, GLM 5.3 Flash and Hy4 Flash — every other
+catalog row answers 403 `model_requires_credits`. Unknown model ids silently fall
+back to `particle-1` upstream (the echoed model differs from the request), so set
+ids explicitly; upstream `/v1/models` is 404, so auto-fetch cannot learn them. One
+completion at a time per account; a running `free-pi-cli` session holds the lease
+(409 `concurrent_session`). ToS sanctions API access directly (sponsored lines ride
+inside response content); prompts go to unvetted third-party providers and sessions
+train models — junk-work lane only.
+
 **Refreshing can honestly fail.** `r` in the dashboard and `minimalrouter refresh`
 call the real refresh endpoint. Providers with no refresh token (zcode plan JWT,
 inference session token) say so plainly; API/keyless rows have no token at all —
@@ -174,3 +187,4 @@ press `t` to re-test. A successful refresh never implies the route now works.
 | opencode | OAuth | sidelined; free tier client-locked |
 | inference | OAuth | connected, token expired, $0.00 balance — credits + re-login needed |
 | freebuff | API (bridge) | live-only, not shipped; needs --login; ToS risk |
+| freepi (x4 rows) | API | works 2026-12-04 — free rows unlimited-right-now; premium 403; 90-day JWT, no refresh |
