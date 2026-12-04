@@ -26,7 +26,7 @@
       "token_url": "https://omnirush.ai/omnirush/device/token",
       "api_mode": "omnirush",
       "routable": false,
-      "note": "2026-11-18 VERDICT with a REAL approved token: omni's gateway returns SSE event:error detail=official_client_required — 'OmniRush works only through the official OmniRush CLI or desktop app, updated to the latest version'. Tried User-Agent omnirush + X-OmniRush-Client cli/3.0.1, browser UA + cli/3.0.1, and cli/2.8.2 — all gated. Token validation passes (401 only when the token is bad), so login works; routing does not. Translator code (api_mode omnirush) is implemented and correct but cannot pass this client gate. Verdict: OAuth login works, NOT routable through a third-party router. Do not advertise as working.",
+      "note": "2026-11-18 VERDICT with a REAL approved token: omni's gateway returns SSE event:error detail=official_client_required \u2014 'OmniRush works only through the official OmniRush CLI or desktop app, updated to the latest version'. Tried User-Agent omnirush + X-OmniRush-Client cli/3.0.1, browser UA + cli/3.0.1, and cli/2.8.2 \u2014 all gated. Token validation passes (401 only when the token is bad), so login works; routing does not. Translator code (api_mode omnirush) is implemented and correct but cannot pass this client gate. Verdict: OAuth login works, NOT routable through a third-party router. Do not advertise as working.",
       "authorize_body": {
         "device_name": "minimalrouter",
         "platform": "linux"
@@ -110,6 +110,17 @@
       "api_mode": "zcode",
       "routable": false,
       "note": "Added 2026-11-18 from primary-source research. Free Start Plan grants live-probe: 3M tok/day GLM-5.3 + 5M/day GLM-5.3-Flash (GET /api/v1/client/configs is unauthenticated). Device flow: POST /api/v1/oauth/cli/init with a client-minted 64-hex Bearer + body {provider:zai} -> flow_id + authorize_url; poll GET /api/v1/oauth/cli/poll/<flow_id> with the same Bearer. Plan lane is Anthropic-Messages only (all OpenAI routes 404) and requires the 3-block identity system + X-ZCode-*/X-OS-* headers + metadata.user_id JSON string; missing identity -> 405 code 3012 (captcha/WAF, account-state dependent). Translator implemented natively (api_mode zcode). routable:false until one real login + completion."
+    },
+    "freepi": {
+      "label": "FreePI (free daily credits)",
+      "base_url": "https://api.freepi.ai/v1",
+      "models": [
+        "particle",
+        "deepseek-v4.1-flash",
+        "glm-5.3-flash",
+        "hy4-flash"
+      ],
+      "note": "2026-12-04 verified live: plain Bearer API row, no client gate. Key = the JWT from the free-pi CLI's ~/.free-pi/agent/credentials.json (field token), 90-day lifetime, no refresh - re-login via CLI on expiry. Free rows: Particle-1, DeepSeek V4.1 Flash, GLM 5.3 Flash, Hy4 Flash; other rows 403 model_requires_credits. Unknown model ids silently fall back to particle-1 - set ids explicitly. One completion at a time per account. Junk-work lane only (ToS: sessions used for training, unvetted upstream providers, sponsored lines inside API response content)."
     }
   }
 }
