@@ -190,7 +190,13 @@ marked rows (parked rows stay on the board, routing skips them), `y` copies the
 selected row's MODEL id untruncated (`Y` the row name, `u` the base URL) — the
 table clips long ids to fit the column, and drag-selecting one would copy the
 ellipsis, which pastes as a broken value, `p`/`P` theme next/prev, `v` density,
-`m` motion on/off, `i` group rows by provider, `?` help, `q` quit (stops the server).
+`m` motion on/off, `i` group rows by provider, `/` filters rows by name / provider /
+model (Esc clears), `s` cycles the sort (file → latency → TPS → OK% → quota), `o`
+opens pool totals since boot (requests, tokens, errors, avg ms), `?` help, `q` quit
+(stops the server). The SELECTED panel shows the row's quota/retry meter
+(`QUOTA 190M left · resets in 4h 12m`, or `QUOTA — (no meter)`), `RETRY in 2s` while
+a retry clock runs, and its since-boot `REQ · TOK · ERR` counters; a cooling row's
+STATUS reads `COOL 25s`.
 
 The curses fallback keeps: Up/Down, `t`, `a`, `d`, `r`, `q`, Esc.
 
@@ -210,7 +216,7 @@ API key from your own machine. Provider logins are separate (OAuth profiles).
 | POST | `/v1/messages` | Anthropic Messages shim for Claude Code: request/response + SSE translation, tool_use/tool_result blocks; routes through the same row chain |
 | GET | `/v1/models` | every pooled model id |
 | GET | `/health` | rows, models, classes, disabled count, serving/blocked, port |
-| GET | `/api/state` | rows + per-row state (provider, cw, tps, ok%, disabled) + pool stats (req/min, tok/s, err%, uptime) + probe progress + version (what the dashboard reads) |
+| GET | `/api/state` | rows + per-row state (provider, cw, tps, ok%, requests/tokens/errors, quota, retry_at, disabled) + pool stats (req/min, tok/s, err%, uptime, since-boot totals, avg ms) + probe progress + version + `proc` (rss_mb, threads) — what the dashboard reads |
 | POST | `/api/test` | `{base, key, model}` probe, does not save |
 | POST | `/api/fetch_models` | `{base, key}` returns the provider's model ids |
 | POST | `/api/add` | `{base, key, model?, name?, api_mode?, user_agent?}` tests, then saves. No model = fetch `/v1/models` and add the set (capped at 25 ids); one candidate must pass a real completion first |

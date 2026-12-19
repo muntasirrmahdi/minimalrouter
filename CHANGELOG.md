@@ -12,6 +12,35 @@ OpenAI-compatible request/response shape, the endpoint, or the install command);
 for backward-compatible features (new providers, classes, dashboard capability, CLI verbs);
 **PATCH** for fixes only.
 
+## [1.10.0] — 2026-12-20
+
+### Added
+
+- **Quota / retry meters on the board.** `/api/state` already carried `quota`,
+  `retry_at` and `retry_source` per row and nothing rendered them. The SELECTED
+  panel now shows `QUOTA 190M left · resets in 4h 12m` (or `QUOTA — (no meter)`
+  when the upstream sent none — a 0 renders only when the header said 0) and
+  `RETRY in 2s` while a retry clock runs; a cooling row's STATUS cell reads
+  `COOL 25s`; the grouped header sums remaining quota per provider
+  (`▸ Kilo Code · 3 rows · 2 serving · 1.9M left` — never across providers).
+- **Per-row lifetime counters.** Client traffic through /v1 bumps
+  `requests/tokens/errors` per row (probes and /api/test do not) — shown in
+  the SELECTED panel as `REQ 412 · TOK 1.2M · ERR 3`, since boot.
+- **Pool totals since boot.** `note_req` now keeps monotonic totals
+  (`total_req`, `total_tok`, `total_err`, `avg_ms` in pool_stats) and the `o`
+  modal shows them.
+- **Filter + sort.** `/` opens a one-line filter (name / provider / model,
+  Esc clears); `s` cycles the sort: file → latency → TPS → OK% → quota. The
+  selection follows the row name, not the index.
+- **Device line.** `/api/state` carries `proc` {rss_mb, threads} (Linux
+  /proc/self/status); the mast shows `37 MB · 6 thr`. No CPU% sampler.
+- **Grouped view persists** in dashboard.json (`grouped` prefs field).
+
+### Changed
+
+- SELECTED panel grew one line (6 → 7) for the quota/counters line; the
+  geometry pin moved to 7.
+
 ## [1.9.7] — 2026-12-20
 
 ### Fixed

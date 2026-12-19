@@ -3567,3 +3567,46 @@ class TestPatchClassV193194(unittest.TestCase):
         self.assertLess(os.path.getsize(mr.LOG_PATH), 120)
 
 
+
+
+class TestV1100CountersProcTotals(unittest.TestCase):
+    """1.10.0: per-row lifetime counters (client-path only), pool totals,
+    proc stats."""
+
+    def setUp(self):
+        self._saved_state = dict(mr.ROW_STATE)
+
+    def tearDown(self):
+        mr.ROW_STATE.clear()
+        mr.ROW_STATE.update(self._saved_state)
+
+    def test_client_counters_only_on_client_calls(self):
+        name = "v1100-ctr"
+        mr.record_state(name, "ok", 100)              # probe-style: not counted
+        self.assertEqual(mr.ROW_STATE[name].get("requests", 0), 0)
+        mr.record_state(name, "ok", 100, tokens=7, client=True)
+        mr.record_state(name, "fail", 50, client=True)
+        st = mr.ROW_STATE[name]
+        self.assertEqual(st["requests"], 2)
+        self.assertEqual(st["tokens"], 7)
+        self.assertEqual(st["errors"], 1)
+
+    def test_totals_are_monotonic_and_read_by_pool_stats(self):
+        r0, t0, e0 = mr.TOTAL_REQ, mr.TOTAL_TOK, mr.TOTAL_ERR
+        mr.note_req(True, 10, 200)
+        mr.note_req(False, 0, 100)
+        self.assertEqual(mr.TOTAL_REQ - r0, 2)
+        self.assertEqual(mr.TOTAL_TOK - t0, 10)
+        self.assertEqual(mr.TOTAL_ERR - e0, 1)
+        s = mr.pool_stats([])
+        self.assertEqual(s["total_req"], mr.TOTAL_REQ)
+        self.assertIn("avg_ms", s)
+
+    def test_proc_stats_reports_rss_and_threads_on_linux(self):
+        ps = mr.proc_stats()
+        if os.path.isdir("/proc"):
+            self.assertIsNotNone(ps)
+            self.assertGreater(ps["rss_mb"], 0)
+            self.assertGreaterEqual(ps["threads"], 1)
+        else:
+            self.assertIsNone(ps)

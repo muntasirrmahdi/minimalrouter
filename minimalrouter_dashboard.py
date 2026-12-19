@@ -21,6 +21,9 @@ Design (v1.2.0, Moon's rulings 2026-11-21): the btop-class console.
 - Motion: wordmark shimmer, mast typewriter + pulse, stat flash on change;
   `m` pauses all animation timers.
 - 14 themes incl. Nous and Claude; p/P cycle; density v.
+- 1.10: quota/retry meters (SELECTED line + COOL countdown + grouped header
+  quota sum), per-row REQ/TOK/ERR counters, `/` filter, `s` sort cycle,
+  `o` pool totals since boot, device line in the mast (RSS MB · threads).
 - Add row in-board (a -> modal, test-before-save via /api/add); batch test (T),
   batch disable/enable (e), batch delete with confirm (d,d), refresh all (R),
   catalog re-fetch (f), help overlay (?).
@@ -273,6 +276,105 @@ def cw_str(cw):
     return str(cw)
 
 
+def _int_or_none(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def quota_left(state):
+    """Remaining allowance from the last response's meter (int) or None.
+
+    Reads any quota key carrying a *remaining* name (x-quota-remaining,
+    ratelimit-remaining). None = the upstream sent no meter — never a
+    fabricated 0."""
+    q = (state or {}).get("quota") or {}
+    for k, v in q.items():
+        if "remaining" in str(k).lower():
+            n = _int_or_none(v)
+            if n is not None:
+                return n
+    return None
+
+
+def quota_reset(state):
+    """Seconds until the allowance resets, or None (any *reset* key)."""
+    q = (state or {}).get("quota") or {}
+    for k, v in q.items():
+        if "reset" in str(k).lower():
+            n = _int_or_none(v)
+            if n is None:
+                return None
+            if n > 100000000:          # an epoch stamp
+                return max(0, int(n - time.time()))
+            return max(0, n)
+    return None
+
+
+def countdown(sec):
+    """Compact duration: '45s', '12m', '4h 12m'."""
+    sec = max(0, int(sec))
+    if sec >= 3600:
+        return "%dh %dm" % (sec // 3600, (sec % 3600) // 60)
+    if sec >= 60:
+        return "%dm" % (sec // 60)
+    return "%ds" % sec
+
+
+def short_countdown(sec):
+    """<= 4-char form for the STATUS cell: 45s / 12m / 3h."""
+    sec = max(0, int(sec))
+    if sec >= 3600:
+        return "%dh" % (sec // 3600)
+    if sec >= 60:
+        return "%dm" % (sec // 60)
+    return "%ds" % sec
+
+
+def retry_in(state, now=None):
+    """Seconds until retry_at (0 when no clock is running)."""
+    now = time.time() if now is None else now
+    try:
+        ra = float((state or {}).get("retry_at") or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, int(round(ra - now))) if ra > now else 0
+
+
+def quota_text(state, now=None):
+    """The SELECTED quota/retry fragment.
+
+    'QUOTA 190M left · resets in 4h 12m' when the meter exists,
+    'QUOTA — (no meter)' when the upstream sent none, plus 'RETRY in 2s'
+    while a retry clock is running. Never renders 0 unless the header said 0.
+    """
+    out = "QUOTA — (no meter)"
+    left = quota_left(state)
+    if left is not None:
+        out = "QUOTA %s left" % compact(left)
+        rs = quota_reset(state)
+        if rs is not None:
+            out += " · resets in " + countdown(rs)
+    r = retry_in(state, now)
+    if r:
+        out += " · RETRY in " + countdown(r)
+    return out
+
+
+def fmt_count(v):
+    """Counter formatter for REQ/TOK: 412 / 1.2K / 1.2M."""
+    try:
+        v = int(v or 0)
+    except (TypeError, ValueError):
+        v = 0
+    if v >= 1000000:
+        return ("%.1fM" % (v / 1000000.0)).replace(".0M", "M")
+    if v >= 1000:
+        return ("%.1fK" % (v / 1000.0)).replace(".0K", "K")
+    return str(v)
+
+
 def pixel_face(value, avail, style):
     """Pixel face when it fits `avail` columns, else ONE bold text line.
 
@@ -332,6 +434,23 @@ def provider_group_key(row):
     return (provider_group_name(row).lower(), str(row.get("name", "")).lower())
 
 
+def group_header_text(prov, rows, now=None):
+    """Grouped header: '▸ Kilo Code · 3 rows · 2 serving · 1.9M left'.
+
+    The quota sum is PER PROVIDER only — units differ across vendors, so
+    never a cross-provider total."""
+    n = len(rows)
+    serving = sum(1 for r in rows
+                  if not r.get("disabled")
+                  and classify(r.get("state") or {}) == "ok")
+    qs = [quota_left(r.get("state") or {}) for r in rows]
+    qs = [q for q in qs if q is not None]
+    head = "▸ %s · %d row%s · %d serving" % (prov, n, "" if n == 1 else "s", serving)
+    if qs:
+        head += " · %s left" % fmt_count(sum(qs))
+    return head
+
+
 def prov_short(name, row_name=""):
     """Provider tag: OAuth labels collapse to alphanumerics ('Nous Portal' ->
     NOUSPORTAL, 'ZCode (Z.ai)' -> ZCODE); domains shorten to the first
@@ -364,18 +483,20 @@ def load_prefs():
         if theme not in THEME_KEYS:
             theme = "midnight"
         return {"theme": theme, "dense": bool(d.get("dense", False)),
-                "motion": d.get("motion", True) is not False}
+                "motion": d.get("motion", True) is not False,
+                "grouped": bool(d.get("grouped", False))}
     except Exception:
-        return {"theme": "midnight", "dense": False, "motion": True}
+        return {"theme": "midnight", "dense": False, "motion": True,
+                "grouped": False}
 
 
-def save_prefs(theme_key, dense, motion):
+def save_prefs(theme_key, dense, motion, grouped=False):
     try:
         os.makedirs(MR_HOME, exist_ok=True)
         tmp = PREF_PATH + ".tmp"
         with open(tmp, "w") as f:
             json.dump({"theme": theme_key, "dense": bool(dense),
-                       "motion": bool(motion)}, f)
+                       "motion": bool(motion), "grouped": bool(grouped)}, f)
         os.replace(tmp, PREF_PATH)
     except Exception:
         pass
@@ -517,6 +638,106 @@ class AddScreen(ModalScreen):
             self.app.pop_screen()
 
 
+# ---------------------------------------------------------------- filter modal
+FILTER_CSS = """
+FilterScreen { align: center middle; }
+#filterbox { width: 60%; max-width: 70; height: auto; border: round $panel;
+             padding: 0 1; }
+#filterdesc { height: 1; margin-bottom: 1; }
+"""
+
+
+class FilterScreen(ModalScreen):
+    """One-line filter: matches row name, provider or model.
+    Enter applies; Esc clears the filter."""
+
+    CSS = FILTER_CSS
+
+    def __init__(self, current, done_cb):
+        super().__init__()
+        self.current = current or ""
+        self.done_cb = done_cb
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="filterbox"):
+            yield Static(Text("FILTER ROWS  —  name / provider / model"
+                              "   (Enter applies · Esc clears)"), id="filterdesc")
+            yield Input(value=self.current, placeholder="substring…", id="in-filter")
+
+    def on_mount(self):
+        try:
+            self.query_one("#in-filter", Input).focus()
+        except Exception:
+            pass
+
+    def on_input_submitted(self, event):
+        event.stop()
+        txt = event.value
+        self.app.pop_screen()
+        self.done_cb(txt)
+
+    def on_key(self, event):
+        if event.key == "escape":
+            event.stop()
+            self.app.pop_screen()
+            self.done_cb("")
+
+
+# ---------------------------------------------------------------- pool modal
+POOL_CSS = """
+PoolScreen { align: center middle; }
+#poolbox { width: 62%; max-width: 66; height: auto; border: round $panel;
+           padding: 0 1; }
+"""
+
+
+class PoolScreen(ModalScreen):
+    """Pool totals since boot — the monotonic counters + the process line."""
+
+    CSS = POOL_CSS
+
+    def on_mount(self):
+        self._opened_at = time.monotonic()
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="poolbox"):
+            yield Static(self._body(), id="poolbody")
+
+    def _body(self):
+        app = self.app
+        p = app.pal()
+        s = app.stats or {}
+        t = Text()
+        t.append("POOL TOTALS — SINCE BOOT", style=f"bold {p['accent']}")
+        tot = int(s.get("total_req", 0) or 0)
+        err = int(s.get("total_err", 0) or 0)
+        pct = (100.0 * err / tot) if tot else 0.0
+        t.append("\n  REQ %s   TOK %s   ERR %d (%.1f%%)   avg %s ms" % (
+            f"{tot:,}", compact(int(s.get("total_tok", 0) or 0)), err, pct,
+            s.get("avg_ms", 0)), style=p["muted"])
+        t.append("\n  uptime %s   ·   counters reset on restart"
+                 % uptime_str(s.get("uptime", 0)), style=p["dim"])
+        if app.proc:
+            t.append("\n  router process: %s MB RSS · %s threads" % (
+                app.proc.get("rss_mb", "?"), app.proc.get("threads", "?")),
+                style=p["dim"])
+        t.append("\n\n  any key closes", style=p["dim"])
+        return t
+
+    def on_key(self, event):
+        event.stop()
+        open_key = getattr(self, "_open_key", None)
+        if (open_key is not None and event.key == open_key
+                and time.monotonic() - getattr(self, "_opened_at", 0) < 0.3):
+            self._open_key = None
+            return
+        self._open_key = None
+        stack = getattr(self.app, "_screen_stack", [])
+        if self not in stack or len(stack) <= 1:
+            return
+        self.dismiss()
+
+
 # ---------------------------------------------------------------- help modal
 HELP_CSS = """
 HelpScreen { align: center middle; }
@@ -563,6 +784,9 @@ class HelpScreen(ModalScreen):
             ("m", "motion on / off — pauses every animation timer"),
             ("Tab", "focus the EVENTS panel  -  g/G newest / oldest"),
             ("i", "group rows by provider (toggle)"),
+            ("/", "filter rows by name / provider / model  (Esc clears)"),
+            ("s", "sort cycle: file → latency → TPS → OK% → quota"),
+            ("o", "pool totals since boot (requests, tokens, errors, avg ms)"),
             ("?", "this help  -  any key closes it (after a short guard)"),
             ("cli", "outside the board: `minimalrouter doctor` diagnoses the "
                    "install (launcher, keys, tokens, ports) and never spends "
@@ -666,9 +890,9 @@ def _build_css():
     .row.sel { background: #123330; }
 
     /* SELECTED: pinned. The gauges are Verticals, so THEY carry the pin. */
-    #selbox { height: 6; margin-top: 1; }
+    #selbox { height: 7; margin-top: 1; }
     Screen.tier-compact #selbox, Screen.tier-micro #selbox { height: 4; }
-    #selrow { height: 4; }
+    #selrow { height: 5; }
     Screen.tier-compact #selrow, Screen.tier-micro #selrow { height: 2; }
     #selid { width: 1fr; height: 100%; padding: 0 1; overflow: hidden; }
     /* 32 wide: 30 content cols holds a 5-glyph pixel face (29 cols). The
@@ -741,7 +965,11 @@ class MissionControl(App):
         self.zone = "table"
         self.del_arm = (None, 0.0)
         self.server_ver = ""
-        self.grouped = False
+        self.grouped = prefs.get("grouped", False)
+        self.rows_all = []
+        self.filter_text = ""
+        self.sort_mode = 0
+        self.proc = None
 
     def pal(self):
         return THEMES[self.theme_ix]
@@ -911,12 +1139,12 @@ class MissionControl(App):
             return
         self.online = True
         self._ensure_tier()          # self-healing tier (event-order independent)
-        self.rows = st.get("rows", []) or []
-        if self.grouped:
-            self.rows.sort(key=provider_group_key)
+        self.rows_all = st.get("rows", []) or []
+        self._apply_view()
         self.nmodels = st.get("models", 0)
         self.stats = st.get("stats", {}) or {}
         self.probe = st.get("probe", self.probe) or self.probe
+        self.proc = st.get("proc")
         self.server_ver = st.get("version", "")
         # the mast carries live/probing/offline + version: with motion OFF the
         # anim timer is paused, so poll() itself must refresh it (found by the
@@ -933,6 +1161,38 @@ class MissionControl(App):
         self.repaint_rows()
         self.update_selected()
         self.update_events()
+
+    SORT_MODES = ("file", "latency", "tps", "ok%", "quota")
+
+    def _apply_view(self):
+        """filter + sort + provider grouping: rows_all -> rows.
+
+        Sort cycles: file order, latency asc, TPS desc, OK% desc, remaining
+        quota desc. A filter matches row name OR provider OR model (one
+        case-insensitive substring)."""
+        rows = list(self.rows_all)
+        ft = (self.filter_text or "").strip().lower()
+        if ft:
+            rows = [r for r in rows if ft in (
+                "%s %s %s" % (r.get("name", ""),
+                              str(r.get("provider") or r.get("oauth_provider") or ""),
+                              r.get("model", ""))).lower()]
+        mode = self.SORT_MODES[self.sort_mode % len(self.SORT_MODES)]
+        try:
+            if mode == "latency":
+                rows.sort(key=lambda r: float((r.get("state") or {}).get("ms") or 1e12))
+            elif mode == "tps":
+                rows.sort(key=lambda r: -float((r.get("state") or {}).get("tps") or 0))
+            elif mode == "ok%":
+                rows.sort(key=lambda r: -(r.get("ok_pct")
+                                          if r.get("ok_pct") is not None else -1))
+            elif mode == "quota":
+                rows.sort(key=lambda r: -(quota_left(r.get("state") or {}) or -1))
+        except Exception:
+            pass
+        if self.grouped:
+            rows.sort(key=provider_group_key)
+        self.rows = rows
 
     def read_new_events(self):
         """Offset-tracking tail of the log: every poll reads only new bytes;
@@ -1026,6 +1286,11 @@ class MissionControl(App):
         lat = ("%dms" % int(s.get("ms") or 0)) if cs not in ("unknown", "off") else "—"
         tps = s.get("tps") or 0
         pct = r.get("ok_pct")
+        status_txt = "TESTING" if testing else cs.upper()
+        if not testing and cs == "cooldown":
+            secs = retry_in(s)
+            if secs:
+                status_txt = "COOL " + short_countdown(secs)
         values = {
             "ROW": clip(name, w["ROW"]),
             "PROV": clip(prov_short(r.get("provider") or r.get("oauth_provider") or "",
@@ -1037,7 +1302,7 @@ class MissionControl(App):
                    if not testing else " " * col_width(cols, w, "LAT"),
             "TPS": ("%d" % round(tps)) if tps else "-",
             "OK": ("%d%%" % pct) if pct is not None else "-",
-            "STATUS": ("TESTING" if testing else cs.upper()).ljust(w["STATUS"]),
+            "STATUS": status_txt.ljust(w["STATUS"]),
             "_mark": "✓" if name in self.marked else " ",
             "_cursor": "▶" if selected else " ",
         }
@@ -1112,7 +1377,10 @@ class MissionControl(App):
                 if head:
                     p = self.pal()
                     out = Text()
-                    out.append("▸ " + head, style=f"bold {p['accent']}")
+                    out.append(group_header_text(
+                        head, [x for x in self.rows
+                               if provider_group_name(x) == head]),
+                        style=f"bold {p['accent']}")
                     out.append("\n")
                     out.append_text(line)
                     w.update(out)
@@ -1140,6 +1408,10 @@ class MissionControl(App):
                 t.append(f"   {PULSE[self.live_ix]} live", style=f"bold {p['ok']}")
             if self.server_ver:
                 t.append(f"   v{self.server_ver}", style=p["dim"])
+            if self.proc:
+                t.append("   %s MB · %s thr" % (
+                    self.proc.get("rss_mb", "?"),
+                    self.proc.get("threads", "?")), style=p["dim"])
         else:
             t.append("   ○ OFFLINE — retrying", style=f"bold {p['bad']}")
         return t
@@ -1242,6 +1514,11 @@ class MissionControl(App):
             s.append(f"  ·  ok {r['ok_pct']}%", style=p["muted"])
         if st.get("error"):
             s.append("  ·  " + clip(st["error"], 46), style=p["dim"])
+        s.append("\n  " + quota_text(st),
+                 style=p["muted"] if quota_left(st) is not None else p["dim"])
+        s.append("  ·  REQ %s  ·  TOK %s  ·  ERR %s" % (
+            fmt_count(st.get("requests", 0)), fmt_count(st.get("tokens", 0)),
+            fmt_count(st.get("errors", 0))), style=p["muted"])
         self._set("#selid", s)
         # Gauges: live TPS + context window, pixel face, half-wordmark height.
         tps = st.get("tps") or 0
@@ -1361,6 +1638,23 @@ class MissionControl(App):
             yield Static(foot, id="foot")
 
     # ---------- actions ----------
+    def _filter_done(self, txt):
+        """Apply a filter text (empty string clears) and repaint the view."""
+        self.filter_text = (txt or "").strip()
+        self._apply_view()
+        self.sel = 0
+        if self.filter_text:
+            self.toast = "filter: %s (%d of %d rows)" % (
+                self.filter_text, len(self.rows), len(self.rows_all))
+        else:
+            self.toast = "filter cleared (%d rows)" % len(self.rows)
+        self.ensure_slots(len(self.rows))
+        for i in range(len(self.row_statics)):
+            self.row_statics[f"slot{i}"].display = i < len(self.rows)
+        self.repaint_rows()
+        self.update_selected(repaint=False)
+        self.update_events()
+
     def _targets(self):
         """Marked rows if any marks, else the cursor row."""
         if self.marked:
@@ -1404,12 +1698,36 @@ class MissionControl(App):
             event.stop()
             self.grouped = not self.grouped
             self.sel = 0
-            if self.grouped:
-                self.rows.sort(key=provider_group_key)
+            self._apply_view()
             self.toast = ("grouped by provider" if self.grouped else "flat row order")
+            save_prefs(THEMES[self.theme_ix]["key"], self.dense, self.motion,
+                       self.grouped)
             self.repaint_rows()
             self.update_selected(repaint=False)
             self.update_events()
+        elif k == "s":
+            event.stop()
+            cur = self.rows[self.sel].get("name") if self.rows else None
+            self.sort_mode = (self.sort_mode + 1) % len(self.SORT_MODES)
+            self._apply_view()
+            if cur is not None:
+                for i, r in enumerate(self.rows):
+                    if r.get("name") == cur:
+                        self.sel = i
+                        break
+            self.sel = min(self.sel, max(0, len(self.rows) - 1))
+            self.toast = "sort: " + self.SORT_MODES[self.sort_mode]
+            self.repaint_rows()
+            self.update_selected(repaint=False)
+            self.update_events()
+        elif k in ("slash", "/") or ch == "/":
+            event.stop()
+            self.app.push_screen(FilterScreen(self.filter_text, self._filter_done))
+        elif k == "o":
+            event.stop()
+            ps = PoolScreen()
+            ps._open_key = k
+            self.app.push_screen(ps)
         elif k == "g":
             event.stop()
             self.ev_scroll = 0

@@ -74,7 +74,7 @@ import urllib.parse
 import urllib.request
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Lock, Semaphore, Thread
+from threading import Lock, Semaphore, Thread, active_count
 
 try:  # single guarded import: every UI helper resolves curses from here
     import curses
@@ -85,7 +85,7 @@ except ImportError:  # platform without curses -> main() degrades to serve
 # CHANGELOG and the git tag all derive from this one line. MAJOR.MINOR.PATCH per
 # semver.org: MAJOR on a breaking client contract, MINOR on backward-compatible
 # features, PATCH on fixes.
-__version__ = "1.9.7"
+__version__ = "1.10.0"
 
 HOME = os.path.expanduser("~")
 MR_HOME = os.path.join(HOME, ".minimalrouter")
@@ -116,6 +116,10 @@ VALID_CLASSES = ("api", "oauth", "keyless")
 STAT_LOCK = Lock()
 REQLOG = []
 REQLOG_MAX = 1000
+TOTAL_REQ = 0         # monotonic since boot — not bounded by REQLOG
+TOTAL_TOK = 0
+TOTAL_ERR = 0
+TOTAL_MS = 0
 REQ_WIN = 60          # seconds — REQ/MIN and TOK/S window
 ERR_WIN = 100         # requests — ERR% rolling window
 BOOT_TIME = time.time()
@@ -1455,7 +1459,7 @@ def quota_from_headers(headers):
 
 
 def record_state(name, status, ms, at=None, error="", tokens=0, quota=None,
-                 retry_at=0, retry_source=""):
+                 retry_at=0, retry_source="", client=False):
     """Single write path for per-row live state.
 
     hist is a JSON-safe list (NOT a deque) so /api/state can serialize it.
@@ -1469,6 +1473,9 @@ def record_state(name, status, ms, at=None, error="", tokens=0, quota=None,
     retry_at is a row that stays deferred forever; the clock is what re-admits it.
     retry_source: "retry-after" when the server named the interval, "backoff"
     when the router ran its own curve.
+    client: True only on a real /v1 request path — bumps the per-row lifetime
+    counters (requests/tokens/errors, since boot). Probes and /api/test keep
+    the default False so the counters measure the user's traffic, not self-tests.
     """
     prev = ROW_STATE.get(name, {})
     hist = list(prev.get("hist", []))
@@ -1487,23 +1494,43 @@ def record_state(name, status, ms, at=None, error="", tokens=0, quota=None,
     if tokens and ms:
         inst = float(tokens) / (ms / 1000.0)
         tps = inst if tps <= 0 else tps * 0.7 + inst * 0.3
+    requests = int(prev.get("requests", 0) or 0)
+    tok_total = int(prev.get("tokens", 0) or 0)
+    errors = int(prev.get("errors", 0) or 0)
+    if client:
+        requests += 1
+        tok_total += int(tokens or 0)
+        if status == "fail":
+            errors += 1
     ROW_STATE[name] = {"status": status, "ms": ms,
                        "at": at if at is not None else time.time(),
                        "error": error, "hist": hist,
                        "fail_streak": streak, "recent": recent,
                        "tps": round(tps, 1), "quota": dict(quota or {}),
                        "retry_at": float(retry_at or 0),
-                       "retry_source": str(retry_source or "")}
+                       "retry_source": str(retry_source or ""),
+                       "requests": requests, "tokens": tok_total,
+                       "errors": errors}
 
 
 def note_req(ok, tokens=0, ms=0):
     """Append one CLIENT request (through /v1) to the traffic ledger, bounded.
     Dashboard probes never enter this ledger — REQ/MIN and ERR% measure real
-    consumer traffic, not self-tests."""
+    consumer traffic, not self-tests.
+
+    TOTAL_* are monotonic since boot (never trimmed with REQLOG) — the pool
+    totals line reads them.
+    """
+    global TOTAL_REQ, TOTAL_TOK, TOTAL_ERR, TOTAL_MS
     with STAT_LOCK:
         REQLOG.append((time.time(), bool(ok), int(tokens or 0), int(ms or 0)))
         if len(REQLOG) > REQLOG_MAX:
             del REQLOG[:len(REQLOG) - REQLOG_MAX]
+        TOTAL_REQ += 1
+        TOTAL_TOK += int(tokens or 0)
+        TOTAL_MS += int(ms or 0)
+        if not ok:
+            TOTAL_ERR += 1
 
 
 def pool_stats(rows, now=None):
@@ -1533,8 +1560,13 @@ def pool_stats(rows, now=None):
         req_min = len(win)
         tok_s = sum(e[2] for e in win) / float(REQ_WIN)
         tail = REQLOG[-ERR_WIN:]
+        t_req, t_tok, t_err, t_ms = TOTAL_REQ, TOTAL_TOK, TOTAL_ERR, TOTAL_MS
     errs = sum(1 for e in tail if not e[1])
     return {"rows": len(rows),
+            "total_req": t_req,
+            "total_tok": t_tok,
+            "total_err": t_err,
+            "avg_ms": int(round(t_ms / t_req)) if t_req else 0,
             "disabled": sum(1 for r in rows if r.get("disabled")),
             "serving": serving,
             "down": down,
@@ -1547,6 +1579,27 @@ def pool_stats(rows, now=None):
             "tok_s": round(tok_s, 1),
             "err_pct": int(round(100.0 * errs / len(tail))) if tail else 0,
             "uptime": int(now - BOOT_TIME)}
+
+
+def proc_stats():
+    """Router-process resource line: RSS (MB) + live threads (Linux only).
+
+    /proc/self/status on Linux; None elsewhere — a fabricated 0 would read
+    as a real measurement. No CPU% sampler: a sampling thread would be a
+    new cost on the thing it measures.
+    """
+    rss = None
+    try:
+        with open("/proc/self/status") as f:
+            for ln in f:
+                if ln.startswith("VmRSS:"):
+                    rss = round(int(ln.split()[1]) / 1024.0, 1)
+                    break
+    except (OSError, ValueError, IndexError):
+        rss = None
+    if rss is None:
+        return None
+    return {"rss_mb": rss, "threads": active_count()}
 
 
 def probe_row(r):
@@ -1897,7 +1950,7 @@ def _messages_chain(body, model):
                 data = json.loads(resp.read() or b"{}")
             cms = (time.time() - t0) * 1000
             usage = data.get("usage") or {}
-            record_state(row["name"], "ok", cms,
+            record_state(row["name"], "ok", cms, client=True,
                          tokens=int(usage.get("completion_tokens") or 0))
             note_req(True, int(usage.get("completion_tokens") or 0), cms)
             return 200, data, None
@@ -1918,7 +1971,7 @@ def _messages_chain(body, model):
             delay = backoff_delay(streak, parse_retry_after(ra_hdr))
             record_state(row["name"], "fail", (time.time() - t0) * 1000,
                          error=detail[:200], quota=quota_from_headers(fh),
-                         retry_at=time.time() + delay,
+                         retry_at=time.time() + delay, client=True,
                          retry_source=("retry-after" if ra_hdr is not None
                                        else "backoff"))
             note_req(False, 0, 0)
@@ -2039,6 +2092,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "models": len(BY_MODEL(enabled_rows())),
                                     "stats": pool_stats(proj),
                                     "probe": prog,
+                                    "proc": proc_stats(),
                                     "version": __version__,
                                     "port": PORT})
         if p in ("/v1/models", "/models"):
@@ -2282,7 +2336,7 @@ class Handler(BaseHTTPRequestHandler):
                             chat = oc["text"]
                             oms = (time.time() - t0) * 1000
                             oct = int(((oc.get("usage") or {}).get("completion_tokens")) or 0)
-                            record_state(row["name"], "ok", oms, tokens=oct)
+                            record_state(row["name"], "ok", oms, tokens=oct, client=True)
                             note_req(True, oct, oms)
                             if stream:
                                 chunk = {"id": "chatcmpl-omnirush",
@@ -2317,7 +2371,7 @@ class Handler(BaseHTTPRequestHandler):
                             chat = zc["text"]
                             zms = (time.time() - t0) * 1000
                             # zcode's bridge reports no usage — tokens 0 is the honest floor.
-                            record_state(row["name"], "ok", zms)
+                            record_state(row["name"], "ok", zms, client=True)
                             note_req(True, 0, zms)
                             if stream:
                                 chunk = {"id": "chatcmpl-zcode",
@@ -2350,7 +2404,7 @@ class Handler(BaseHTTPRequestHandler):
                         if row.get("api_mode") == "responses":
                             chat = chat_from_responses(row, body)
                             rms = (time.time() - t0) * 1000
-                            record_state(row["name"], "ok", rms)
+                            record_state(row["name"], "ok", rms, client=True)
                             note_req(True, 0, rms)
                             if stream:
                                 chunk = {"id": "chatcmpl-responses",
@@ -2399,7 +2453,7 @@ class Handler(BaseHTTPRequestHandler):
                                 log("stream client disconnected mid-row %s"
                                     % row["name"])
                             sms = (time.time() - t0) * 1000
-                            record_state(row["name"], "ok", sms,
+                            record_state(row["name"], "ok", sms, client=True,
                                          quota=quota_from_headers(
                                              getattr(resp, "headers", None)))
                             note_req(True, 0, sms)  # streamed usage not parsed — floor
@@ -2414,7 +2468,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "completion_tokens") or 0)
                             except Exception:
                                 pass
-                            record_state(row["name"], "ok", nms, tokens=nct,
+                            record_state(row["name"], "ok", nms, tokens=nct, client=True,
                                          quota=quota_from_headers(getattr(resp, "headers", None)))
                             note_req(True, nct, nms)
                             self._send(200, raw=data)
@@ -2445,7 +2499,7 @@ class Handler(BaseHTTPRequestHandler):
                         ra_secs = parse_retry_after(ra_hdr)
                         delay = backoff_delay(streak, ra_secs)
                         record_state(row["name"], "fail", fms, error=detail[:200],
-                                     quota=quota_from_headers(fh),
+                                     quota=quota_from_headers(fh), client=True,
                                      retry_at=time.time() + delay,
                                      retry_source=("retry-after" if ra_secs is not None
                                                    else "backoff"))
@@ -3306,6 +3360,10 @@ Mission Control keys:
   e        disable/enable marked/cursor row (routing skips disabled rows)
   p / P    theme next/prev   v      density     m  motion (animation) on/off
   Tab      focus the EVENTS panel (up/down scroll it, g/G jump)
+  i        group rows by provider (toggle)
+  /        filter rows by name / provider / model  (Esc clears)
+  s        sort cycle: file → latency → TPS → OK%% → quota
+  o        pool totals since boot (requests, tokens, errors, avg ms)
   ?        key reference.  Board trouble? Start outside it:
            minimalrouter doctor     (diagnoses the install, spends nothing)
            minimalrouter doctor --fix   (applies the safe repairs)

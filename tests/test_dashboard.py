@@ -81,9 +81,10 @@ class TestDashboardHelpers(unittest.TestCase):
             d.MR_HOME = tmp
             d.PREF_PATH = os.path.join(tmp, "dashboard.json")
             try:
-                d.save_prefs("ocean", True, True)
+                d.save_prefs("ocean", True, True, True)
                 self.assertEqual(d.load_prefs(),
-                                 {"theme": "ocean", "dense": True, "motion": True})
+                                 {"theme": "ocean", "dense": True, "motion": True,
+                                  "grouped": True})
                 d.save_prefs("ember", False, False)
                 self.assertEqual(d.load_prefs()["motion"], False)
                 d.save_prefs("not-a-theme", False, True)
@@ -91,7 +92,8 @@ class TestDashboardHelpers(unittest.TestCase):
                 with open(d.PREF_PATH, "w") as f:
                     f.write("{corrupt")
                 self.assertEqual(d.load_prefs(),
-                                 {"theme": "midnight", "dense": False, "motion": True})
+                                 {"theme": "midnight", "dense": False, "motion": True,
+                                  "grouped": False})
             finally:
                 d.MR_HOME, d.PREF_PATH = old_home, old_pref
 
@@ -210,7 +212,7 @@ class TestDashboardApp(unittest.TestCase):
             app = d.MissionControl(port=0)
             async with app.run_test(size=(120, 40)) as pilot:
                 app.online = True
-                app.rows = [
+                app.rows_all = [
                     {"name": "z1", "provider": "zeta", "class": "api",
                      "model": "m/z", "base": "https://z/v1", "key_src": "env:Z",
                      "state": {"status": "ok"}},
@@ -218,6 +220,7 @@ class TestDashboardApp(unittest.TestCase):
                      "model": "m/a", "base": "https://a/v1", "key_src": "env:A",
                      "state": {"status": "ok"}},
                 ]
+                app._apply_view()
                 app.ensure_slots(2)
                 app.rebuild_stats()
                 app.repaint_rows()
@@ -585,7 +588,7 @@ class TestDashboardGeometry(unittest.TestCase):
             with self.subTest(size=(w, h)):
                 s = self._mount(w, h)
                 if s["vis"]["#selbox"]:
-                    self.assertLessEqual(s["regions"]["#selbox"][1], 6,
+                    self.assertLessEqual(s["regions"]["#selbox"][1], 7,
                                          "selbox h=%s" % s["regions"]["#selbox"][1])
                     self.assertLessEqual(s["regions"][".gauge"][1], 4,
                                          "gauge h=%s" % s["regions"][".gauge"][1])
@@ -1869,3 +1872,120 @@ class TestLabelsMatchWhatTheKeysDo(unittest.TestCase):
         body = m.group(1)
         self.assertIn("_plan_key", body, "col_plan must memoize on its key")
         self.assertIn("_plan", body)
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual not installed")
+class TestV1100Meters(unittest.TestCase):
+    """Per-row meters: quota/retry text, cooldown countdown, group quota sum,
+    filter/sort view pipeline. Pure helpers + the app's _apply_view."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.d = _load()
+
+    def test_quota_left_none_when_no_meter_and_zero_is_real(self):
+        d = self.d
+        self.assertIsNone(d.quota_left({}))
+        self.assertIsNone(d.quota_left({"quota": {}}))
+        self.assertIsNone(d.quota_left({"quota": {"retry-after": 10}}))
+        self.assertEqual(d.quota_left({"quota": {"x-quota-remaining": 0}}), 0)
+        self.assertEqual(d.quota_left({"quota": {"x-quota-remaining": 119981841}}),
+                         119981841)
+
+    def test_quota_text_variants(self):
+        import time as _t
+        d = self.d
+        self.assertEqual(d.quota_text({}), "QUOTA — (no meter)")
+        self.assertEqual(
+            d.quota_text({"quota": {"x-quota-remaining": 190000000,
+                                    "x-quota-reset": 15120}}),
+            "QUOTA 190M left · resets in 4h 12m")
+        now = _t.time()
+        txt = d.quota_text({"quota": {"x-quota-remaining": 5},
+                            "retry_at": now + 2}, now=now)
+        self.assertIn("RETRY in 2s", txt)
+        self.assertIn("QUOTA 5 left", txt)
+
+    def test_retry_in_and_countdowns(self):
+        import time as _t
+        d = self.d
+        now = _t.time()
+        self.assertEqual(d.retry_in({"retry_at": now + 5}, now=now), 5)
+        self.assertEqual(d.retry_in({"retry_at": now - 5}, now=now), 0)
+        self.assertEqual(d.retry_in({}, now=now), 0)
+        self.assertEqual(d.countdown(45), "45s")
+        self.assertEqual(d.countdown(12 * 60), "12m")
+        self.assertEqual(d.countdown(4 * 3600 + 12 * 60), "4h 12m")
+        self.assertEqual(d.short_countdown(45), "45s")
+        self.assertEqual(d.short_countdown(12 * 60), "12m")
+        self.assertEqual(d.short_countdown(7200), "2h")
+
+    def test_group_header_sums_quota_per_provider_only(self):
+        d = self.d
+        rows = [
+            {"name": "a", "state": {"status": "ok", "quota": {"x-quota-remaining": 1000000}}},
+            {"name": "b", "state": {"status": "fail",
+                                    "error": "HTTP Error 429: x", "fail_streak": 1,
+                                    "quota": {"x-quota-remaining": 500000}}},
+            {"name": "c", "state": {"status": "ok"}},
+        ]
+        h = d.group_header_text("Kilo Code", rows)
+        self.assertTrue(h.startswith("▸ Kilo Code · 3 rows · 2 serving"))
+        self.assertIn("1.5M left", h)
+        h2 = d.group_header_text("NoQuota", [rows[2]])
+        self.assertNotIn("left", h2)
+
+    def test_apply_view_filter_and_sort(self):
+        d = self.d
+        app = d.MissionControl(port=8799)
+        app.rows_all = [
+            {"name": "zilla", "provider": "Kilo", "model": "m/a", "ok_pct": 99,
+             "state": {"status": "ok", "ms": 500, "tps": 10,
+                       "quota": {"x-quota-remaining": 5}}},
+            {"name": "alpha", "provider": "Groq", "model": "m/b", "ok_pct": 50,
+             "state": {"status": "ok", "ms": 100, "tps": 50,
+                       "quota": {"x-quota-remaining": 900}}},
+            {"name": "mid", "provider": "FreePi", "model": "zzz",
+             "state": {"status": "fail", "error": "HTTP Error 429: x",
+                       "fail_streak": 1, "retry_at": 1e18}},
+        ]
+        app._apply_view()
+        self.assertEqual([r["name"] for r in app.rows], ["zilla", "alpha", "mid"])
+        # filter: name
+        app.filter_text = "alp"
+        app._apply_view()
+        self.assertEqual([r["name"] for r in app.rows], ["alpha"])
+        # filter: provider and model
+        app.filter_text = "freepi"
+        app._apply_view()
+        self.assertEqual([r["name"] for r in app.rows], ["mid"])
+        app.filter_text = "m/b"
+        app._apply_view()
+        self.assertEqual([r["name"] for r in app.rows], ["alpha"])
+        app.filter_text = ""
+        # sort: latency asc
+        app.sort_mode = app.SORT_MODES.index("latency")
+        app._apply_view()
+        self.assertEqual(app.rows[0]["name"], "alpha")
+        # sort: tps desc
+        app.sort_mode = app.SORT_MODES.index("tps")
+        app._apply_view()
+        self.assertEqual(app.rows[0]["name"], "alpha")
+        # sort: ok% desc
+        app.sort_mode = app.SORT_MODES.index("ok%")
+        app._apply_view()
+        self.assertEqual(app.rows[0]["name"], "zilla")
+        # sort: quota desc
+        app.sort_mode = app.SORT_MODES.index("quota")
+        app._apply_view()
+        self.assertEqual(app.rows[0]["name"], "alpha")
+
+    def test_row_line_shows_cool_countdown_for_cooldown(self):
+        d = self.d
+        app = d.MissionControl(port=8799)
+        import time as _t
+        r = {"name": "cx", "state": {"status": "fail",
+                                     "error": "HTTP Error 429: x",
+                                     "fail_streak": 1, "retry_at": _t.time() + 30}}
+        line = app.row_line(r, False).plain
+        self.assertIn("COOL 30s", line)
