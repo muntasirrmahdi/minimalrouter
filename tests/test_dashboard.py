@@ -137,7 +137,7 @@ class TestDashboardApp(unittest.TestCase):
         d = self.d
 
         async def go():
-            app = d.MissionControl(port=8790)
+            app = d.MissionControl(port=8799)
             async with app.run_test(size=(120, 40)) as pilot:
                 await pilot.pause(0.6)
                 # no server running -> offline state, must not crash
@@ -158,7 +158,7 @@ class TestDashboardApp(unittest.TestCase):
         d = self.d
 
         async def go():
-            app = d.MissionControl(port=8790)
+            app = d.MissionControl(port=8799)
             async with app.run_test(size=(120, 40)) as pilot:
                 await pilot.pause(0.3)
                 # inject synthetic state directly (no network)

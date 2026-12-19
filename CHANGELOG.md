@@ -12,6 +12,33 @@ OpenAI-compatible request/response shape, the endpoint, or the install command);
 for backward-compatible features (new providers, classes, dashboard capability, CLI verbs);
 **PATCH** for fixes only.
 
+## [1.9.7] — 2026-12-20
+
+### Fixed
+
+- **The probe now uses a translator row's own transport.** `probe()` sent every
+  row through the plain OpenAI-chat `upstream()` path, so a `zcode` row (an
+  Anthropic-Messages plan lane) and an `omnirush` row (Responses-only, client-
+  policed) were probed at the wrong URL and read a 404 forever — `probe_all`,
+  `/api/test` and the dashboard test key reported those rows DOWN for a
+  transport mismatch that had nothing to do with the row. The probe now
+  dispatches `api_mode` zcode/omnirush rows through `chat_from_zcode()` /
+  `chat_from_omnirush()` exactly as the client path does, reports an empty
+  translator reply as a failure ("empty content"), and `probe_auto()` no
+  longer tries the Responses fallback for a translator row.
+- **Doctor reads the real pidfile format.** `write_pidfile()` writes
+  "pid port" but the doctor parsed the whole line with int() — the real file
+  read as "no pidfile", so a live server showed the "no pidfile" warning and
+  a stale pidfile was reported as "none (clean state)" (and `doctor --fix`
+  could never clear it). Doctor now reads the first field.
+
+### Tests
+
+- TestProbeTranslatorDispatchV197 pins the zcode/omnirush dispatch, the
+  empty-text failure, and the no-Responses-retry rule; two doctor tests use
+  the writer's own "pid port" format; two dashboard tests no longer assume
+  port 8790 is free (they failed whenever the user's router was running).
+
 ## [1.9.6] — 2026-12-01
 
 ### Fixed

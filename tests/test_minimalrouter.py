@@ -1511,6 +1511,18 @@ class TestDoctor(unittest.TestCase):
         self.assertIn("removed the stale pidfile", self.text(data2, "OK"))
         self.assertEqual(code2, 0)
 
+    def test_stale_pidfile_in_real_writer_format_is_detected(self):
+        # write_pidfile() writes "pid port"; a fixture that writes a bare pid
+        # passes while the real file reads as "no pidfile".
+        open(mr.PID_PATH, "w").write("%d %d\n" % (4194304, 8790))
+        code, data = self.run_doctor()
+        self.assertIn("stale", self.text(data, "WARN"))
+
+    def test_live_pidfile_in_writer_format_reads_alive(self):
+        open(mr.PID_PATH, "w").write("%d %d\n" % (os.getpid(), 8790))
+        code, data = self.run_doctor()
+        self.assertIn("server pid", self.text(data, "OK"))
+
     def test_fix_never_touches_user_data(self):
         """rows.json / oauth.json / dashboard.json hold his data and his LIVE
         preferences. A diagnostic that overwrites them creates a second
@@ -2984,6 +2996,82 @@ class TestProbeAutoV160(unittest.TestCase):
             mr.probe = old
         self.assertTrue(res[0])
         self.assertEqual(calls, ["responses"])
+
+
+class TestProbeTranslatorDispatchV197(unittest.TestCase):
+    """The boot/cycle probe must go through a translator row's OWN transport —
+    a plain chat probe posts at the plan-lane URL and reads a 404 forever."""
+
+    def _zrow(self):
+        return {"api_mode": "zcode", "base": "https://zcode.invalid/x/messages",
+                "key": "tok", "model": "glm-5.3-flash"}
+
+    def _orow(self):
+        return {"api_mode": "omnirush", "base": "https://omnirush.invalid/x/v1",
+                "key": "tok", "model": "gpt-6-astra"}
+
+    def test_probe_dispatches_zcode_translator(self):
+        calls = []
+        old = mr.chat_from_zcode
+
+        def fake(row, payload):
+            calls.append((row.get("api_mode"), payload.get("model")))
+            return {"text": "OK"}
+
+        mr.chat_from_zcode = fake
+        try:
+            res = mr.probe("https://zcode.invalid/x/messages", "tok", "glm-5.3-flash",
+                           row=self._zrow())
+        finally:
+            mr.chat_from_zcode = old
+        self.assertTrue(res[0], res)
+        self.assertEqual(calls, [("zcode", "glm-5.3-flash")])
+
+    def test_probe_dispatches_omnirush_translator(self):
+        calls = []
+        old = mr.chat_from_omnirush
+
+        def fake(row, payload):
+            calls.append(row.get("api_mode"))
+            return {"text": "OK"}
+
+        mr.chat_from_omnirush = fake
+        try:
+            res = mr.probe("https://omnirush.invalid/x/v1", "tok", "gpt-6-astra",
+                           row=self._orow())
+        finally:
+            mr.chat_from_omnirush = old
+        self.assertTrue(res[0], res)
+        self.assertEqual(calls, ["omnirush"])
+
+    def test_empty_translator_text_is_a_failure(self):
+        old = mr.chat_from_zcode
+        mr.chat_from_zcode = lambda row, payload: {"text": ""}
+        try:
+            res = mr.probe("https://zcode.invalid/x/messages", "tok",
+                           "glm-5.3-flash", row=self._zrow())
+        finally:
+            mr.chat_from_zcode = old
+        self.assertFalse(res[0])
+        self.assertIn("empty", res[2])
+
+    def test_probe_auto_does_not_retry_responses_for_translator_rows(self):
+        calls = []
+        old = mr.probe
+
+        def fake_probe(base, key, model, row=None):
+            calls.append((row or {}).get("api_mode"))
+            return (False, 5.0, "HTTPError: HTTP Error 404: Not Found", "", 0, {})
+
+        mr.probe = fake_probe
+        try:
+            res, row = mr.probe_auto("https://zcode.invalid/x/messages", "K", "m",
+                                     self._zrow())
+        finally:
+            mr.probe = old
+        self.assertFalse(res[0])
+        self.assertEqual(calls, ["zcode"],
+                         "no responses retry for a translator row")
 
 
 class TestWriteRowsKeepsSecretsV160(unittest.TestCase):

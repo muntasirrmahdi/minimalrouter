@@ -85,7 +85,7 @@ except ImportError:  # platform without curses -> main() degrades to serve
 # CHANGELOG and the git tag all derive from this one line. MAJOR.MINOR.PATCH per
 # semver.org: MAJOR on a breaking client contract, MINOR on backward-compatible
 # features, PATCH on fixes.
-__version__ = "1.9.6"
+__version__ = "1.9.7"
 
 HOME = os.path.expanduser("~")
 MR_HOME = os.path.join(HOME, ".minimalrouter")
@@ -1113,6 +1113,33 @@ def chat_from_zcode(row, payload):
 
 
 
+def _probe_translator(row, base, key, payload, t0):
+    """Probe a translator-path row through its OWN transport.
+
+    probe()/upstream() are the plain OpenAI-chat path; a zcode row is an
+    Anthropic-Messages plan lane and an omnirush row is a Responses-only,
+    client-policed gateway. A plain probe posts /v1/chat/completions at the
+    plan-lane URL and reads a 404 forever, so every probe reports the row
+    DOWN for a transport mismatch that has nothing to do with the row.
+    """
+    row = dict(row or {})
+    row["base"] = base or row.get("base", "")
+    row["key"] = key or row.get("key", "")
+    try:
+        if row.get("api_mode") == "zcode":
+            out = chat_from_zcode(row, payload)
+        else:
+            out = chat_from_omnirush(row, payload)
+    except Exception as e:
+        return False, (time.time() - t0) * 1000, "%s: %s" % (
+            type(e).__name__, e), "", 0, None
+    ms = (time.time() - t0) * 1000
+    text = str((out or {}).get("text", "") or "")
+    if not text.strip():
+        return False, ms, "empty content", "", 0, None
+    return True, ms, "", text.strip()[:80], 0, None
+
+
 def probe(base, key, model, row=None):
     """Marker probe. Returns (ok, ms, error, content, completion_tokens, quota).
 
@@ -1129,6 +1156,8 @@ def probe(base, key, model, row=None):
     payload = {"model": model, "max_tokens": 200,
                "messages": [{"role": "user",
                              "content": "Reply with exactly: OK"}]}
+    if row.get("api_mode") in ("zcode", "omnirush"):
+        return _probe_translator(row, base, key, payload, t0)
     try:
         resp = upstream(base, key, "/v1/chat/completions", payload,
                         timeout=budget, row=row)
@@ -1178,7 +1207,7 @@ def probe_auto(base, key, model, row=None):
     Returns ((ok, ms, error, content, tokens, quota), row_used).
     """
     row = dict(row or {})
-    if row.get("api_mode") == "responses":
+    if row.get("api_mode") in ("responses", "zcode", "omnirush"):
         return probe(base, key, model, row=row), row
     res = probe(base, key, model, row=row)
     if res[0]:
@@ -4311,7 +4340,9 @@ def doctor(fix=False, as_json=False, coverage=False):
     pid = 0
     try:
         with open(PID_PATH, encoding="utf-8") as f:
-            pid = int((f.read() or "0").strip() or 0)
+            # write_pidfile() writes "pid port"; take the FIRST field, or the
+            # real file fails int() and every pidfile reads as "none".
+            pid = int((f.read().split() or ["0"])[0] or 0)
     except (OSError, ValueError):
         pid = 0
     if pid:
