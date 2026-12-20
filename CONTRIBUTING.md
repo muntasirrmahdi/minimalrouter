@@ -147,7 +147,7 @@ first, per `SECURITY.md` scope.
 - [Conventional Commits](https://www.conventionalcommits.org/)
   (`fix(scope):`, `feat(scope):`, `docs:`...).
 - Fill in the PR template; one concern per PR, no drive-by cleanup.
-- CI (offline tests on Python 3.11-3.14 + install smoke) must be green; never
+- CI (offline tests on Python 3.8-3.14 + install smoke) must be green; never
   claim green without the live check.
 - Public-artifact rules: no personal names, no private account details, no real
   keys in any committed file. Provider verdicts carry evidence and dates; never

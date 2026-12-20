@@ -25,7 +25,8 @@ audit: class derivation and spoof resistance, `token_live` no-expiry semantics,
 `ep()` path joining, OAuth error-shape normalisation, `state_for` field contract
 (D1), zombie-aware liveness (D3), `oauth add` URL validation (D2, subprocess),
 and the failure-envelope upstream body (D4, loopback fixture server). CI runs the
-suite on Python 3.11-3.14 (the dashboard tests skip when textual is absent, so the
+suite on Python 3.8-3.14 (3.8-3.10 on ubuntu-22.04, 3.11-3.14 on ubuntu-latest; the
+dashboard tests skip when textual is absent, so the
 core job stays zero-dep), an install-smoke job that runs `install.sh` from the
 checkout into a throwaway HOME and asserts the curses fallback without textual,
 an `install-smoke-windows` job that runs `install.ps1` on `windows-latest` and
