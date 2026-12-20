@@ -1700,8 +1700,7 @@ class MissionControl(App):
             self.sel = 0
             self._apply_view()
             self.toast = ("grouped by provider" if self.grouped else "flat row order")
-            save_prefs(THEMES[self.theme_ix]["key"], self.dense, self.motion,
-                       self.grouped)
+            self._save_prefs()
             self.repaint_rows()
             self.update_selected(repaint=False)
             self.update_events()
@@ -1782,21 +1781,21 @@ class MissionControl(App):
             self.theme_ix = (self.theme_ix + 1) % len(THEMES)
             self._apply_theme_classes()
             self.toast = f"theme: {THEMES[self.theme_ix]['key']}"
-            save_prefs(THEMES[self.theme_ix]["key"], self.dense, self.motion)
+            self._save_prefs()
             self.rerender_local()
         elif k == "P":
             event.stop()
             self.theme_ix = (self.theme_ix - 1) % len(THEMES)
             self._apply_theme_classes()
             self.toast = f"theme: {THEMES[self.theme_ix]['key']}"
-            save_prefs(THEMES[self.theme_ix]["key"], self.dense, self.motion)
+            self._save_prefs()
             self.rerender_local()
         elif k == "v":
             event.stop()
             self.dense = not self.dense
             self.screen.set_class(self.dense, "dense")
             self.toast = "density: compact" if self.dense else "density: airy"
-            save_prefs(THEMES[self.theme_ix]["key"], self.dense, self.motion)
+            self._save_prefs()
             self.rerender_local()
         elif k == "m":
             event.stop()
@@ -1809,7 +1808,7 @@ class MissionControl(App):
             except Exception:
                 pass
             self.toast = "motion: on" if self.motion else "motion: off (timers paused)"
-            save_prefs(THEMES[self.theme_ix]["key"], self.dense, self.motion)
+            self._save_prefs()
             self.render_wordmark()
             self._set("#mast", self.termbar_text())
             self.update_events()
@@ -1866,6 +1865,15 @@ class MissionControl(App):
         # or the id landed on the clipboard
         self.toast = "copied %s: %s" % (label, val)
         self.update_events()
+
+    def _save_prefs(self):
+        """Persist the board prefs — grouped included, at every call site.
+
+        1.10.0 shipped `save_prefs(...)` without `grouped` on the theme/density/
+        motion keys, so pressing p/P/v/m silently reset the saved grouped view.
+        """
+        save_prefs(THEMES[self.theme_ix]["key"], self.dense, self.motion,
+                   self.grouped)
 
     def _add_done(self, msg):
         self.toast = msg

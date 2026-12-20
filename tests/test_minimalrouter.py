@@ -3610,3 +3610,216 @@ class TestV1100CountersProcTotals(unittest.TestCase):
             self.assertGreaterEqual(ps["threads"], 1)
         else:
             self.assertIsNone(ps)
+
+
+class TestV1101Hardening(unittest.TestCase):
+    """1.10.1 core hardening: request firewall, body bounds, client timeout,
+    race-free state writer, mid-stream commit."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        rows = os.path.join(self.tmp.name, "rows.json")
+        with open(rows, "w") as f:
+            json.dump([
+                {"name": "r1", "base": "https://x1/v1", "model": "m1", "key": "K"},
+                {"name": "r2", "base": "https://x2/v1", "model": "m1", "key": "K"},
+            ], f)
+        self._saved = (mr.ROWS_PATH, mr.OAUTH_PROFILES_PATH, mr.OAUTH_PATH)
+        self._saved_state = dict(mr.ROW_STATE)
+        mr.ROWS_PATH = rows
+        mr.OAUTH_PROFILES_PATH = os.path.join(self.tmp.name, "none.json")
+        mr.OAUTH_PATH = os.path.join(self.tmp.name, "none2.json")
+        self.srv = HTTPServer(("127.0.0.1", 0), mr.Handler)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        (mr.ROWS_PATH, mr.OAUTH_PROFILES_PATH, mr.OAUTH_PATH) = self._saved
+        mr.ROW_STATE.clear()
+        mr.ROW_STATE.update(self._saved_state)
+        self.tmp.cleanup()
+
+    def _raw(self, payload, timeout=6):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
+        s.sendall(payload)
+        s.settimeout(timeout)
+        out = b""
+        try:
+            while True:
+                d = s.recv(65536)
+                if not d:
+                    break
+                out += d
+        except socket.timeout:
+            pass
+        s.close()
+        return out
+
+    def _post_raw(self, path, body):
+        data = json.dumps(body).encode()
+        return self._raw(
+            b"POST " + path.encode() + b" HTTP/1.1\r\nHost: x\r\n"
+            b"Content-Type: application/json\r\nContent-Length: "
+            + str(len(data)).encode() + b"\r\n\r\n" + data)
+
+    # --- F1: bad input is answered, never dropped ---------------------------
+    def test_invalid_content_length_is_400_not_a_dropped_connection(self):
+        out = self._raw(b"POST /api/test HTTP/1.1\r\nHost: x\r\n"
+                        b"Content-Length: abc\r\n\r\n")
+        self.assertTrue(out.startswith(b"HTTP/1.0 400"), out[:120])
+        self.assertIn(b"invalid Content-Length", out)
+
+    def test_non_object_json_body_is_400(self):
+        for body in ([1, 2], None, "text"):
+            out = self._post_raw("/api/test", body)
+            self.assertTrue(out.startswith(b"HTTP/1.0 400"), (body, out[:120]))
+            self.assertIn(b"JSON object body required", out)
+
+    def test_wrong_typed_fields_are_400_not_a_crash(self):
+        cases = [("/api/add", {"base": 123}),
+                 ("/api/add", {"base": "http://x", "key": 5}),
+                 ("/api/add", {"base": "http://x", "model": 5}),
+                 ("/api/add", {"base": "http://x", "name": 5}),
+                 ("/api/add", {"base": "http://x", "api_mode": 5}),
+                 ("/api/test", {"base": 123, "model": "m1"}),
+                 ("/api/fetch_models", {"base": 5}),
+                 ("/api/refresh", {"provider": ["a"]}),
+                 ("/api/remove", {"name": 5}),
+                 ("/api/disable", {"name": 5})]
+        for path, payload in cases:
+            out = self._post_raw(path, payload)
+            self.assertTrue(out.startswith(b"HTTP/1.0 400"),
+                            (path, payload, out[:120]))
+            self.assertIn(b"must be a string", out)
+
+    def test_v1_endpoints_reject_wrong_types(self):
+        out = self._post_raw("/v1/chat/completions", {"model": 5})
+        self.assertTrue(out.startswith(b"HTTP/1.0 400"), out[:120])
+        out = self._post_raw("/v1/chat/completions",
+                             {"model": "m1", "messages": "nope"})
+        self.assertTrue(out.startswith(b"HTTP/1.0 400"), out[:120])
+        out = self._post_raw("/v1/messages", {"model": 5, "messages": []})
+        self.assertTrue(out.startswith(b"HTTP/1.0 400"), out[:120])
+
+    def test_anthropic_bad_max_tokens_defaults_instead_of_crashing(self):
+        out = mr.anthropic_to_openai({"model": "m", "max_tokens": "abc",
+                                      "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(out["max_tokens"], 1024)
+        out = mr.anthropic_to_openai({"model": "m", "max_tokens": 77,
+                                      "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(out["max_tokens"], 77)
+
+    def test_unexpected_exception_becomes_500_json_not_a_dropped_socket(self):
+        with open(mr.ROWS_PATH, "w") as f:
+            f.write("{not json")
+        out = self._raw(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertTrue(out.startswith(b"HTTP/1.0 500"), out[:120])
+        self.assertIn(b"internal error", out)
+
+    # --- F2: body bounds ----------------------------------------------------
+    def test_oversized_body_is_413_before_reading(self):
+        saved = mr.MAX_BODY_BYTES
+        mr.MAX_BODY_BYTES = 64
+        try:
+            out = self._raw(b"POST /api/test HTTP/1.1\r\nHost: x\r\n"
+                            b"Content-Length: 100000\r\n\r\n")
+        finally:
+            mr.MAX_BODY_BYTES = saved
+        self.assertTrue(out.startswith(b"HTTP/1.0 413"), out[:120])
+
+    # --- F3: the handler carries a socket timeout ---------------------------
+    def test_handler_declares_the_client_timeout(self):
+        self.assertEqual(mr.Handler.timeout, mr.CLIENT_TIMEOUT)
+        self.assertGreater(mr.CLIENT_TIMEOUT, 0)
+
+    def test_stalled_client_is_dropped_by_the_socket_timeout(self):
+        class FastTimeout(mr.Handler):
+            timeout = 0.3
+
+        srv = HTTPServer(("127.0.0.1", 0), FastTimeout)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            s.settimeout(4)
+            t0 = time.time()
+            first = s.recv(4096)          # the server gives up on its own
+            elapsed = time.time() - t0
+            s.close()
+            self.assertEqual(first, b"", "stalled connection was not closed")
+            self.assertLess(elapsed, 3.0)
+
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            s.sendall(b"POST /api/test HTTP/1.1\r\nHost: x\r\n"
+                      b"Content-Length: 50\r\n\r\n")   # body never arrives
+            s.settimeout(4)
+            t0 = time.time()
+            out = b""
+            try:
+                while True:
+                    d = s.recv(4096)
+                    if not d:
+                        break
+                    out += d
+            except socket.timeout:
+                pass
+            elapsed = time.time() - t0
+            s.close()
+            self.assertLess(elapsed, 3.0)
+            self.assertTrue(out.startswith(b"HTTP/1.0 408") or out == b"",
+                            out[:120])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    # --- F4: record_state is race-free --------------------------------------
+    def test_record_state_concurrent_updates_are_not_lost(self):
+        name = "v1101-race"
+        n_threads, n_calls = 8, 4000
+        mr.ROW_STATE.pop(name, None)
+
+        def worker():
+            for _ in range(n_calls):
+                mr.record_state(name, "ok", 5, client=True, tokens=1)
+
+        ts = [threading.Thread(target=worker) for _ in range(n_threads)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        st = mr.ROW_STATE[name]
+        self.assertEqual(st["requests"], n_threads * n_calls,
+                         "lost counter updates under concurrency")
+        self.assertEqual(st["tokens"], n_threads * n_calls)
+
+    # --- mid-stream failure must not try a second row on the same response ---
+    def test_midstream_failure_closes_instead_of_writing_a_second_reply(self):
+        calls = []
+        first = {"n": 0}
+
+        class FakeStream:
+            headers = {}
+
+            def read(self, amt=None):
+                first["n"] += 1
+                if first["n"] == 1:
+                    return b'data: {"choices": [{"delta": {"content": "a"}}]}\n\n'
+                raise RuntimeError("upstream died mid-stream")
+
+        def fake_upstream(base, key, path, payload=None, timeout=None, row=None):
+            calls.append(row.get("name") if row else "?")
+            return FakeStream()
+
+        real = mr.upstream
+        mr.upstream = fake_upstream
+        try:
+            out = self._post_raw("/v1/chat/completions",
+                                 {"model": "m1", "stream": True,
+                                  "messages": [{"role": "user", "content": "hi"}]})
+        finally:
+            mr.upstream = real
+        self.assertEqual(len(calls), 1,
+                         "tried another row on an already-committed response")
+        self.assertEqual(out.count(b"HTTP/1.0 200"), 1, out[:200])

@@ -234,6 +234,30 @@ class TestDashboardApp(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_theme_density_motion_keys_keep_the_grouped_pref(self):
+        """1.10.0 shipped save_prefs() without `grouped` on p/P/v/m: pressing
+        any of them silently reset the persisted grouped view (1.10.1)."""
+        d = self.d
+
+        async def go():
+            app = d.MissionControl(port=0)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause(0.3)
+                app.grouped = True
+                await pilot.press("p")
+                await pilot.pause(0.2)
+                self.assertTrue(d.load_prefs()["grouped"], "p reset grouped")
+                await pilot.press("v")
+                await pilot.pause(0.2)
+                self.assertTrue(d.load_prefs()["grouped"], "v reset grouped")
+                await pilot.press("m")
+                await pilot.pause(0.2)
+                self.assertTrue(d.load_prefs()["grouped"], "m reset grouped")
+                await pilot.press("q")
+                await pilot.pause(0.2)
+
+        asyncio.run(go())
+
 
 if __name__ == "__main__":
     unittest.main()

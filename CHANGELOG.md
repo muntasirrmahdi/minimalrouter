@@ -12,6 +12,57 @@ OpenAI-compatible request/response shape, the endpoint, or the install command);
 for backward-compatible features (new providers, classes, dashboard capability, CLI verbs);
 **PATCH** for fixes only.
 
+## [1.10.1] — 2026-12-21
+
+Core hardening from the v1.x end-to-end audit (v1.10.0 baseline).
+
+### Fixed
+
+- **A bad request can no longer kill its connection.** `do_GET`/`do_POST` had no
+  exception firewall: a wrong-typed field, a non-object JSON body or a malformed
+  Content-Length raised inside the handler, the thread printed a traceback and
+  the client got a dropped socket with no HTTP reply at all (9 of 23 malformed
+  payloads in the audit). Every unexpected error is now a JSON 500 with a log
+  line, expected client errors are 400s, and `/api/add`, `/api/test`,
+  `/api/fetch_models`, `/api/refresh`, `/api/remove`, `/api/disable`,
+  `/v1/chat/completions` and `/v1/messages` reject wrong-typed fields
+  (`field 'x' must be a string`); a bad `max_tokens` in the Anthropic shim
+  falls back to 1024 instead of raising.
+- **Content-Length is validated and the body is bounded.** `int()` over a
+  garbage header crashed the handler; any value was read into memory as-is.
+  Bad values → 400, a body over `MINIMALROUTER_MAX_BODY_MB` (default 32) → 413
+  before a byte is read, a short body → 400.
+- **A stalled client can no longer pin a worker thread.** No socket timeout
+  existed: 3 half-open requests held 3 threads indefinitely (measured 4→7).
+  Every connection now carries `MINIMALROUTER_CLIENT_TIMEOUT` (default 60 s);
+  a body read that times out answers 408.
+- **`record_state` is race-free.** It was a lockless read-modify-write: 8
+  threads x 4000 calls counted 26,693 of 32,000 (the audit probe at 8x2000 lost
+  9.6%). The per-row counters, hist/recent and fail streak now update under
+  STATE_LOCK (and `/api/remove` pops under the same lock).
+- **A mid-stream failure no longer writes a second response.** When a stream
+  had already sent its 200 head and the upstream then failed, the failover loop
+  recorded the failure and went on to the next row, writing a second
+  `HTTP/1.0 200` head inside the first response's body. A committed response
+  now closes the connection instead.
+- **The board keeps `grouped` when p/P/v/m are pressed.** Those keys called
+  `save_prefs(...)` without the `grouped` argument, so the persisted grouped
+  view silently reset to false.
+
+### Added
+
+- `MINIMALROUTER_CLIENT_TIMEOUT` (seconds, default 60) and
+  `MINIMALROUTER_MAX_BODY_MB` (default 32) — named in `minimalrouter -h`.
+
+### Tests
+
+- `TestV1101Hardening` (11 tests): invalid Content-Length, non-object body,
+  wrong-typed fields, v1 type checks, bad max_tokens, the 500 firewall, 413
+  body cap, the declared client timeout + a live stalled-client close, the
+  record_state concurrency gate (fails pre-fix: 8x4000), and the mid-stream
+  no-second-reply gate. Dashboard: a p/v/m key test keeps the grouped pref.
+  301 tests OK on both interpreters.
+
 ## [1.10.0] — 2026-12-20
 
 ### Added

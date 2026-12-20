@@ -85,7 +85,7 @@ except ImportError:  # platform without curses -> main() degrades to serve
 # CHANGELOG and the git tag all derive from this one line. MAJOR.MINOR.PATCH per
 # semver.org: MAJOR on a breaking client contract, MINOR on backward-compatible
 # features, PATCH on fixes.
-__version__ = "1.10.0"
+__version__ = "1.10.1"
 
 HOME = os.path.expanduser("~")
 MR_HOME = os.path.join(HOME, ".minimalrouter")
@@ -138,6 +138,21 @@ MAX_WORKERS = int(os.environ.get("MINIMALROUTER_MAX_WORKERS", "64"))
 LOG_MAX_BYTES = int(os.environ.get("MINIMALROUTER_LOG_MAX_BYTES",
                                   str(5 * 1024 * 1024)))
 LOG_LOCK = Lock()
+
+# 1.10.1 core hardening. A client connection gets a socket timeout (a stalled
+# request can no longer pin a worker thread forever), a request body is bounded
+# (one POST cannot ask the server to read unbounded bytes into memory), and the
+# live-state writer is locked (concurrent requests must not lose counter updates).
+try:
+    CLIENT_TIMEOUT = float(os.environ.get("MINIMALROUTER_CLIENT_TIMEOUT", "60"))
+except ValueError:
+    CLIENT_TIMEOUT = 60.0
+try:
+    MAX_BODY_BYTES = int(float(os.environ.get("MINIMALROUTER_MAX_BODY_MB", "32"))
+                         * 1024 * 1024)
+except ValueError:
+    MAX_BODY_BYTES = 32 * 1024 * 1024
+STATE_LOCK = Lock()
 
 # v1.8.0 runtime discipline. These are the knobs the pool needs so a burst of
 # concurrent clients cannot hammer one free tier N ways at once, and so a 429
@@ -1477,40 +1492,41 @@ def record_state(name, status, ms, at=None, error="", tokens=0, quota=None,
     counters (requests/tokens/errors, since boot). Probes and /api/test keep
     the default False so the counters measure the user's traffic, not self-tests.
     """
-    prev = ROW_STATE.get(name, {})
-    hist = list(prev.get("hist", []))
-    if ms is not None:
-        hist.append(int(ms))
-        hist = hist[-HIST_MAX:]
-    streak = int(prev.get("fail_streak", 0) or 0)
-    if status == "fail":
-        streak += 1
-    elif status == "ok":
-        streak = 0
-    recent = list(prev.get("recent", []))
-    recent.append(1 if status == "ok" else 0)
-    recent = recent[-RECENT_MAX:]
-    tps = float(prev.get("tps", 0.0) or 0.0)
-    if tokens and ms:
-        inst = float(tokens) / (ms / 1000.0)
-        tps = inst if tps <= 0 else tps * 0.7 + inst * 0.3
-    requests = int(prev.get("requests", 0) or 0)
-    tok_total = int(prev.get("tokens", 0) or 0)
-    errors = int(prev.get("errors", 0) or 0)
-    if client:
-        requests += 1
-        tok_total += int(tokens or 0)
+    with STATE_LOCK:
+        prev = ROW_STATE.get(name, {})
+        hist = list(prev.get("hist", []))
+        if ms is not None:
+            hist.append(int(ms))
+            hist = hist[-HIST_MAX:]
+        streak = int(prev.get("fail_streak", 0) or 0)
         if status == "fail":
-            errors += 1
-    ROW_STATE[name] = {"status": status, "ms": ms,
-                       "at": at if at is not None else time.time(),
-                       "error": error, "hist": hist,
-                       "fail_streak": streak, "recent": recent,
-                       "tps": round(tps, 1), "quota": dict(quota or {}),
-                       "retry_at": float(retry_at or 0),
-                       "retry_source": str(retry_source or ""),
-                       "requests": requests, "tokens": tok_total,
-                       "errors": errors}
+            streak += 1
+        elif status == "ok":
+            streak = 0
+        recent = list(prev.get("recent", []))
+        recent.append(1 if status == "ok" else 0)
+        recent = recent[-RECENT_MAX:]
+        tps = float(prev.get("tps", 0.0) or 0.0)
+        if tokens and ms:
+            inst = float(tokens) / (ms / 1000.0)
+            tps = inst if tps <= 0 else tps * 0.7 + inst * 0.3
+        requests = int(prev.get("requests", 0) or 0)
+        tok_total = int(prev.get("tokens", 0) or 0)
+        errors = int(prev.get("errors", 0) or 0)
+        if client:
+            requests += 1
+            tok_total += int(tokens or 0)
+            if status == "fail":
+                errors += 1
+        ROW_STATE[name] = {"status": status, "ms": ms,
+                           "at": at if at is not None else time.time(),
+                           "error": error, "hist": hist,
+                           "fail_streak": streak, "recent": recent,
+                           "tps": round(tps, 1), "quota": dict(quota or {}),
+                           "retry_at": float(retry_at or 0),
+                           "retry_source": str(retry_source or ""),
+                           "requests": requests, "tokens": tok_total,
+                           "errors": errors}
 
 
 def note_req(ok, tokens=0, ms=0):
@@ -1830,10 +1846,14 @@ def anthropic_to_openai(body):
             msgs.append({"role": role, "content": "".join(texts)})
     out["model"] = body.get("model", "")
     out["messages"] = msgs
-    if body.get("max_tokens") is not None:
-        out["max_tokens"] = int(body["max_tokens"])
-    else:
+    mt = body.get("max_tokens")
+    if mt is None:
         out["max_tokens"] = 1024
+    else:
+        try:
+            out["max_tokens"] = int(mt)
+        except (TypeError, ValueError):
+            out["max_tokens"] = 1024
     for k in ("temperature", "top_p"):
         if body.get(k) is not None:
             out[k] = body[k]
@@ -1984,6 +2004,7 @@ def _messages_chain(body, model):
 
 def _anthropic_sse(handler, anth):
     """Buffer the translated message and emit Anthropic SSE events."""
+    handler._responded = True
     handler.send_response(200)
     handler.send_header("Content-Type", "text/event-stream")
     handler.send_header("Cache-Control", "no-cache")
@@ -2022,8 +2043,30 @@ def _anthropic_sse(handler, anth):
     handler._chunk(b"")
 
 
+class _HttpError(Exception):
+    """An expected client error: answered with its status and a JSON error body."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = int(status)
+        self.message = str(message)
+
+
+def _str_field(body, name):
+    """A request field that must be a string (or absent). 400 otherwise."""
+    v = body.get(name, "")
+    if v is None:
+        return ""
+    if not isinstance(v, str):
+        raise _HttpError(400, "field '%s' must be a string" % name)
+    return v
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "minimalrouter/" + __version__
+    # Per-connection socket timeout: a stalled client is dropped instead of
+    # pinning a worker thread forever (1.10.1).
+    timeout = CLIENT_TIMEOUT
 
     def log_message(self, fmt, *args):
         pass
@@ -2031,6 +2074,7 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, code, obj=None, raw=None, ctype="application/json"):
         data = raw if raw is not None else (
             json.dumps(obj).encode() if obj is not None else b"")
+        self._responded = True
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
@@ -2041,11 +2085,82 @@ class Handler(BaseHTTPRequestHandler):
     def _chunk(self, data):
         self.wfile.write(("%x\r\n" % len(data)).encode() + data + b"\r\n")
 
+    def _stream_begin(self):
+        """Send the 200 SSE head once; mark the response as committed."""
+        self._responded = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
     def _body(self):
-        ln = int(self.headers.get("Content-Length", 0))
-        return json.loads(self.rfile.read(ln) or b"{}")
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            return {}
+        try:
+            ln = int(raw_len)
+        except (TypeError, ValueError):
+            raise _HttpError(400, "invalid Content-Length")
+        if ln < 0:
+            raise _HttpError(400, "invalid Content-Length")
+        if ln > MAX_BODY_BYTES:
+            raise _HttpError(413, "request body too large (%d bytes; limit %d)"
+                             % (ln, MAX_BODY_BYTES))
+        if ln == 0:
+            return {}
+        try:
+            raw = self.rfile.read(ln)
+        except (socket.timeout, TimeoutError):
+            raise _HttpError(408, "request body read timed out")
+        except OSError:
+            raise _HttpError(400, "request body read failed")
+        if len(raw) < ln:
+            raise _HttpError(400, "truncated request body (%d of %d bytes)"
+                             % (len(raw), ln))
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise _HttpError(400, "bad json: %s" % e)
+
+    def _fail(self, method, exc):
+        """Last-resort firewall: an unexpected error becomes a 500 JSON reply.
+
+        Before 1.10.1 an exception inside a handler dropped the connection with
+        no HTTP reply at all (the client saw a reset). If a response was already
+        started (streaming) we can only close the connection.
+        """
+        log("ERROR %s %s: %s: %s" % (method, self.path.split("?")[0],
+                                     type(exc).__name__, exc))
+        if getattr(self, "_responded", False):
+            self.close_connection = True
+            return
+        try:
+            self._send(500, {"error": "internal error: %s: %s"
+                                      % (type(exc).__name__, str(exc)[:200])})
+        except Exception:
+            pass
 
     def do_GET(self):
+        try:
+            return self._do_get()
+        except _HttpError as e:
+            return self._send(e.status, {"error": e.message})
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as e:
+            return self._fail("GET", e)
+
+    def do_POST(self):
+        try:
+            return self._do_post()
+        except _HttpError as e:
+            return self._send(e.status, {"error": e.message})
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as e:
+            return self._fail("POST", e)
+
+    def _do_get(self):
         p = self.path.split("?")[0]
         if p == "/api/oauth/providers":
             profiles = read_oauth_profiles()
@@ -2102,15 +2217,18 @@ class Handler(BaseHTTPRequestHandler):
                 for i in sorted(bm)]})
         return self._send(404, {"error": "not found"})
 
-    def do_POST(self):
+    def _do_post(self):
         p = self.path.split("?")[0]
-        try:
-            body = self._body()
-        except json.JSONDecodeError as e:
-            return self._send(400, {"error": "bad json: %s" % e})
+        body = self._body()
+        if not isinstance(body, dict):
+            raise _HttpError(400, "JSON object body required")
 
         if p in ("/v1/messages", "/messages"):
             model = body.get("model", "")
+            if not isinstance(model, str):
+                raise _HttpError(400, "model must be a string")
+            if "messages" in body and not isinstance(body.get("messages"), list):
+                raise _HttpError(400, "messages must be a list")
             oa = anthropic_to_openai(body)
             status, data, err = _messages_chain(oa, model)
             if status != 200:
@@ -2122,6 +2240,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, anth)
         if p == "/api/refresh":
             pid = body.get("provider", "")
+            if pid is None:
+                pid = ""
+            if not isinstance(pid, str):
+                raise _HttpError(400, "provider must be a string")
             ids = [pid] if pid else sorted(read_oauth_profiles())
             out = []
             for p_id in ids:
@@ -2129,8 +2251,9 @@ class Handler(BaseHTTPRequestHandler):
                 out.append({"provider": p_id, "ok": ok, "message": msg})
             return self._send(200, {"results": out})
         if p == "/api/test":
-            base, key, model = (body.get("base", ""), body.get("key", ""),
-                                body.get("model", ""))
+            base = _str_field(body, "base")
+            key = _str_field(body, "key")
+            model = _str_field(body, "model")
             if not (base and model):
                 return self._send(400, {"error": "base + model required"})
             with ROW_LOCK:
@@ -2158,7 +2281,8 @@ class Handler(BaseHTTPRequestHandler):
                                "content": content, "tokens": tokens})
 
         if p == "/api/fetch_models":
-            base, key = body.get("base", ""), body.get("key", "")
+            base = _str_field(body, "base")
+            key = _str_field(body, "key")
             if not base:
                 return self._send(400, {"error": "base required"})
             try:
@@ -2170,12 +2294,12 @@ class Handler(BaseHTTPRequestHandler):
                                         % (type(e).__name__, e)})
 
         if p == "/api/add":
-            base = body.get("base", "").strip()
-            key = body.get("key", "").strip()
-            model = body.get("model", "").strip()
-            name = body.get("name", "").strip()
-            api_mode = body.get("api_mode", "").strip()
-            user_agent = body.get("user_agent", "").strip()
+            base = _str_field(body, "base").strip()
+            key = _str_field(body, "key").strip()
+            model = _str_field(body, "model").strip()
+            name = _str_field(body, "name").strip()
+            api_mode = _str_field(body, "api_mode").strip()
+            user_agent = _str_field(body, "user_agent").strip()
             if not base:
                 return self._send(400, {"error": "base required"})
             if api_mode and api_mode not in ("chat_completions", "responses"):
@@ -2252,7 +2376,7 @@ class Handler(BaseHTTPRequestHandler):
                 "api_mode": used.get("api_mode", "chat_completions")})
 
         if p == "/api/remove":
-            name = body.get("name", "")
+            name = _str_field(body, "name")
             with ROW_LOCK:
                 oauth_names = {r["name"] for r in oauth_rows()}
                 if name in oauth_names:
@@ -2264,12 +2388,13 @@ class Handler(BaseHTTPRequestHandler):
                 if len(kept) == len(rows):
                     return self._send(404, {"error": "no such row"})
                 write_rows(kept)
-            ROW_STATE.pop(name, None)
+            with STATE_LOCK:
+                ROW_STATE.pop(name, None)
             log("REMOVE %s" % name)
             return self._send(200, {"ok": True})
 
         if p == "/api/disable":
-            name = body.get("name", "")
+            name = _str_field(body, "name")
             flag = bool(body.get("disabled", True))
             with ROW_LOCK:
                 rows = read_rows()
@@ -2310,6 +2435,10 @@ class Handler(BaseHTTPRequestHandler):
         if p in ("/v1/chat/completions", "/chat/completions"):
             bm = BY_MODEL(enabled_rows())
             model = body.get("model", "")
+            if not isinstance(model, str):
+                raise _HttpError(400, "model must be a string")
+            if "messages" in body and not isinstance(body.get("messages"), list):
+                raise _HttpError(400, "messages must be a list")
             stream = bool(body.get("stream", False))
             chain = order_chain(bm.get(model)) if bm.get(model) else None
             if not chain:
@@ -2347,10 +2476,7 @@ class Handler(BaseHTTPRequestHandler):
                                                       "delta": {"role": "assistant",
                                                                 "content": chat},
                                                       "finish_reason": "stop"}]}
-                                self.send_response(200)
-                                self.send_header("Content-Type", "text/event-stream")
-                                self.send_header("Transfer-Encoding", "chunked")
-                                self.end_headers()
+                                self._stream_begin()
                                 self._chunk(("data: %s\n\n" % json.dumps(chunk)).encode())
                                 self._chunk(b"data: [DONE]\n\n")
                                 self._chunk(b"")
@@ -2382,10 +2508,7 @@ class Handler(BaseHTTPRequestHandler):
                                                       "delta": {"role": "assistant",
                                                                 "content": chat},
                                                       "finish_reason": "stop"}]}
-                                self.send_response(200)
-                                self.send_header("Content-Type", "text/event-stream")
-                                self.send_header("Transfer-Encoding", "chunked")
-                                self.end_headers()
+                                self._stream_begin()
                                 self._chunk(("data: %s\n\n" % json.dumps(chunk)).encode())
                                 self._chunk(b"data: [DONE]\n\n")
                                 self._chunk(b"")
@@ -2415,10 +2538,7 @@ class Handler(BaseHTTPRequestHandler):
                                                       "delta": {"role": "assistant",
                                                                 "content": chat},
                                                       "finish_reason": "stop"}]}
-                                self.send_response(200)
-                                self.send_header("Content-Type", "text/event-stream")
-                                self.send_header("Transfer-Encoding", "chunked")
-                                self.end_headers()
+                                self._stream_begin()
                                 self._chunk(("data: %s\n\n" % json.dumps(chunk)).encode())
                                 self._chunk(b"data: [DONE]\n\n")
                                 self._chunk(b"")
@@ -2437,11 +2557,7 @@ class Handler(BaseHTTPRequestHandler):
                         resp = upstream(row["base"], row["key"],
                                         "/v1/chat/completions", body, row=row)
                         if stream:
-                            self.send_response(200)
-                            self.send_header("Content-Type",
-                                             "text/event-stream")
-                            self.send_header("Transfer-Encoding", "chunked")
-                            self.end_headers()
+                            self._stream_begin()
                             try:
                                 while True:
                                     ch = resp.read(4096)
@@ -2504,6 +2620,14 @@ class Handler(BaseHTTPRequestHandler):
                                      retry_source=("retry-after" if ra_secs is not None
                                                    else "backoff"))
                         note_req(False, 0, fms)
+                        if getattr(self, "_responded", False):
+                            # Headers already went out on this response (a stream
+                            # started): another row cannot be tried on the same
+                            # socket. Close instead of writing a second reply.
+                            log("FAIL %s via %s mid-stream: %s (%.1fs)"
+                                % (model, row["name"], detail, time.time() - t0))
+                            self.close_connection = True
+                            return
                         log("FAIL %s via %s: %s (%.1fs) -> next"
                             % (model, row["name"], detail, time.time() - t0))
                 finally:
@@ -3335,6 +3459,8 @@ Env:   MINIMALROUTER_PROBE_INTERVAL=seconds (default 600; 0 = boot probe only)
        MINIMALROUTER_ROW_CONCURRENCY=n (default 1; 0 = unlimited)
        MINIMALROUTER_MAX_WORKERS=n (default 64; 0 = unlimited)
        MINIMALROUTER_LOG_MAX_BYTES=n (default 5 MB; 0 disables rotation)
+       MINIMALROUTER_CLIENT_TIMEOUT=seconds (default 60; a stalled client is dropped)
+       MINIMALROUTER_MAX_BODY_MB=n (default 32; a larger request body gets 413)
 No server authentication. Localhost only. Three connection classes, one engine path:
   API     - a key or key_env in rows.json (dashboard: press a, paste URL + key).
   OAUTH   - a device-flow profile: `oauth add` then `oauth <id>`.
