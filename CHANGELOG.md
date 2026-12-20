@@ -12,6 +12,34 @@ OpenAI-compatible request/response shape, the endpoint, or the install command);
 for backward-compatible features (new providers, classes, dashboard capability, CLI verbs);
 **PATCH** for fixes only.
 
+## [1.10.2] — 2026-12-21
+
+Docs truth pass + small fixes from the same v1.x core audit.
+
+### Fixed
+
+- **`oauth list` no longer calls an expired token "connected".** It checked only
+  for the presence of `access_token`; a token whose `expires_at` had passed read
+  as connected. The state now goes through `token_live()`: connected / expired /
+  not connected.
+- **Docs corrected to the shipped surface.** `docs/architecture.md` said
+  `load_env()` reads the process env first (it reads `~/.hermes/.env` only — a
+  shell export never reaches the engine) and that token liveness goes through
+  `token_live()` (the request path uses a 60 s expiry margin; `token_live()` is
+  the shared no-expiry rule); the HTTP handler map now describes the 1.10.1
+  firewall. README gained an Environment section (all 11 env vars) and says
+  "Python 3.8+ (CI tests 3.11–3.14)". `minimalrouter -h` names the two
+  remaining env knobs (`MINIMALROUTER_PRE_ROTATE_SKEW`,
+  `MINIMALROUTER_ROW_SLOT_TIMEOUT`).
+
+### Removed
+
+- Dead code: `oauth_post()` and `run_server()` had no callers.
+
+### Tests
+
+- `TestOAuthListState` (3 tests: expired / live / no-expiry token). 304 tests.
+
 ## [1.10.1] — 2026-12-21
 
 Core hardening from the v1.x end-to-end audit (v1.10.0 baseline).

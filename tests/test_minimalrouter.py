@@ -3823,3 +3823,36 @@ class TestV1101Hardening(unittest.TestCase):
         self.assertEqual(len(calls), 1,
                          "tried another row on an already-committed response")
         self.assertEqual(out.count(b"HTTP/1.0 200"), 1, out[:200])
+
+
+class TestOAuthListState(unittest.TestCase):
+    """1.10.2: `oauth list` must not call an expired token 'connected'."""
+
+    def _run(self, token_rec):
+        tmp = tempfile.mkdtemp()
+        mr_home = os.path.join(tmp, ".minimalrouter")
+        os.makedirs(mr_home)
+        with open(os.path.join(mr_home, "oauth-providers.json"), "w") as f:
+            json.dump({"profiles": {"p1": {"label": "P1", "base_url": "https://x/v1",
+                                           "models": ["m1"]}}}, f)
+        with open(os.path.join(mr_home, "oauth.json"), "w") as f:
+            json.dump({"p1": token_rec}, f)
+        env = dict(os.environ, HOME=tmp)
+        p = subprocess.run([sys.executable, str(ENGINE), "oauth", "list"],
+                           capture_output=True, text=True, timeout=30,
+                           env=env, cwd=tmp)
+        return p
+
+    def test_expired_token_reads_expired_not_connected(self):
+        p = self._run({"access_token": "t", "expires_at": time.time() - 60})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("expired", p.stdout)
+        self.assertNotIn("connected", p.stdout)
+
+    def test_live_token_reads_connected(self):
+        p = self._run({"access_token": "t", "expires_at": time.time() + 3600})
+        self.assertIn("connected", p.stdout)
+
+    def test_no_expiry_token_reads_connected(self):
+        p = self._run({"access_token": "t", "expires_at": 0})
+        self.assertIn("connected", p.stdout)

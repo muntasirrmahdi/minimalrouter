@@ -23,7 +23,7 @@ of every row in your terminal.
 | **A real terminal dashboard** | Mission Control board out of the box: centered btop-class frame, block-pixel wordmark, 8 pixel-digit stat tiles (rows / models / serving / down / req-per-min / tokens-per-s / error % / uptime) that reconcile: serving + down + unprobed == rows, so no row is ever invisible, a dense table with provider, class, context window, latency, TPS, OK% and a live status vocabulary (OK/COOLDOWN/STALE/DEAD/GATED/EMPTY), multi-row marks with batch test/delete/park, a selected-row panel with TPS+CW gauges, a scrollable event tail, 14 themes (incl. Nous and Claude) + density + motion toggles. The board picks a layout tier from the live terminal height (wordmark and the detail panels scale down on short screens instead of clipping), pins every panel so the route table can never be starved, and `?` opens the full key reference as an overlay; the installer bundles it (Textual, in a dedicated venv), and if that setup isn't possible the core falls back to a stdlib curses board. |
 | **One-word provider connects** | A name-to-endpoint registry makes a known tool a single word: `oauth add`, type the name, approve in the browser. Unknown tools stay addable by pasting a base URL once. |
 | **Native translators** | Providers that need a transformed request (Responses-only gateways, Anthropic-Messages plan lanes) route through sibling transports in the same file — endpoints and identity assets are data, not code. A `/v1/messages` shim lets Claude Code use the same pool. |
-| **Runs anywhere Python runs** | Linux, macOS, Windows (native `install.ps1` or WSL2). One file, Python 3.8+, no database, no web UI, nothing to configure beyond a JSON file of rows. |
+| **Runs anywhere Python runs** | Linux, macOS, Windows (native `install.ps1` or WSL2). One file, Python 3.8+ (CI tests 3.11–3.14), no database, no web UI, nothing to configure beyond a JSON file of rows. |
 
 ## Quick Install
 
@@ -204,6 +204,24 @@ Board trouble? Run `minimalrouter doctor` outside the board: it diagnoses the
 install, never spends a token, and `minimalrouter fix` applies the safe repairs.
 `minimalrouter doctor --coverage` prints how much of the catalogue doctor can
 actually repair automatically.
+
+## Environment
+
+Every knob is an environment variable; the defaults are what a normal install runs.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MINIMALROUTER_PORT` | `8790` | listener port (127.0.0.1 only) |
+| `MINIMALROUTER_TUI` | `auto` | `auto` \| `textual` \| `curses` — which board to try |
+| `MINIMALROUTER_PROBE_INTERVAL` | `600` | seconds between background row probes; `0` = boot probe only |
+| `MINIMALROUTER_PRE_ROTATE_INTERVAL` | `300` | seconds between OAuth pre-rotation passes; `0` disables |
+| `MINIMALROUTER_PRE_ROTATE_SKEW` | `300` | refresh a token when it dies inside this many seconds |
+| `MINIMALROUTER_ROW_CONCURRENCY` | `1` | in-flight requests allowed per row; `0` = unlimited |
+| `MINIMALROUTER_ROW_SLOT_TIMEOUT` | `30` | seconds a request waits for a busy row slot before the chain moves on |
+| `MINIMALROUTER_MAX_WORKERS` | `64` | request worker threads; `0` = unlimited |
+| `MINIMALROUTER_LOG_MAX_BYTES` | `5242880` | log rotates at this size; `0` disables rotation |
+| `MINIMALROUTER_CLIENT_TIMEOUT` | `60` | socket timeout for a client connection — a stalled request is dropped |
+| `MINIMALROUTER_MAX_BODY_MB` | `32` | largest request body accepted; a bigger one gets HTTP 413 |
 
 ## API
 

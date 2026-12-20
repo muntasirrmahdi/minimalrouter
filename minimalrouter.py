@@ -85,7 +85,7 @@ except ImportError:  # platform without curses -> main() degrades to serve
 # CHANGELOG and the git tag all derive from this one line. MAJOR.MINOR.PATCH per
 # semver.org: MAJOR on a breaking client contract, MINOR on backward-compatible
 # features, PATCH on fixes.
-__version__ = "1.10.1"
+__version__ = "1.10.2"
 
 HOME = os.path.expanduser("~")
 MR_HOME = os.path.join(HOME, ".minimalrouter")
@@ -2713,15 +2713,6 @@ def oauth_headers(provider, token, org_id="", user_agent=""):
     return h
 
 
-def oauth_post(url, provider, token, payload, org_id="", timeout=TIMEOUT):
-    req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Accept", "application/json")
-    for k, v in oauth_headers(provider, token, org_id).items():
-        req.add_header(k, v)
-    return urllib.request.urlopen(req, timeout=timeout)
-
-
 def oauth_device_start(provider):
     spec = read_oauth_profiles().get(provider)
     if not spec:
@@ -3393,10 +3384,6 @@ def stop_server():
     return len(stopped), "stopped PID(s): %s" % ", ".join(stopped)
 
 
-def run_server():
-    _Srv((HOST, PORT), Handler).serve_forever()
-
-
 class _Srv(ThreadingHTTPServer):
     """A 128-deep accept backlog plus a bounded worker pool.
 
@@ -3456,7 +3443,9 @@ Usage:
 Endpoint: http://127.0.0.1:%d/v1     (env MINIMALROUTER_PORT overrides the port)
 Env:   MINIMALROUTER_PROBE_INTERVAL=seconds (default 600; 0 = boot probe only)
        MINIMALROUTER_PRE_ROTATE_INTERVAL=seconds (default 300; 0 disables)
+       MINIMALROUTER_PRE_ROTATE_SKEW=seconds (default 300; refresh inside this window)
        MINIMALROUTER_ROW_CONCURRENCY=n (default 1; 0 = unlimited)
+       MINIMALROUTER_ROW_SLOT_TIMEOUT=seconds (default 30; wait for a busy row slot)
        MINIMALROUTER_MAX_WORKERS=n (default 64; 0 = unlimited)
        MINIMALROUTER_LOG_MAX_BYTES=n (default 5 MB; 0 disables rotation)
        MINIMALROUTER_CLIENT_TIMEOUT=seconds (default 60; a stalled client is dropped)
@@ -4743,7 +4732,13 @@ def main():
                 print("No OAuth profiles yet. Add one: minimalrouter oauth add")
                 return 0
             for pid, spec in sorted(profiles.items()):
-                state = "connected" if (auth.get(pid) or {}).get("access_token") else "not connected"
+                rec = auth.get(pid) or {}
+                if token_live(rec):
+                    state = "connected"
+                elif rec.get("access_token"):
+                    state = "expired"
+                else:
+                    state = "not connected"
                 hint = spec.get("class") if spec.get("class") in VALID_CLASSES else "oauth"
                 print("%-14s %-24s %-12s class: %-7s models: %s"
                       % (pid, spec.get("label", pid), state, hint,
