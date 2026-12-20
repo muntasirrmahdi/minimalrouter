@@ -85,7 +85,7 @@ except ImportError:  # platform without curses -> main() degrades to serve
 # CHANGELOG and the git tag all derive from this one line. MAJOR.MINOR.PATCH per
 # semver.org: MAJOR on a breaking client contract, MINOR on backward-compatible
 # features, PATCH on fixes.
-__version__ = "1.10.2"
+__version__ = "1.10.3"
 
 HOME = os.path.expanduser("~")
 MR_HOME = os.path.join(HOME, ".minimalrouter")
@@ -2096,6 +2096,9 @@ class Handler(BaseHTTPRequestHandler):
     def _body(self):
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
+            if self.headers.get("Transfer-Encoding"):
+                raise _HttpError(411, "chunked request bodies are not supported — "
+                                      "send a Content-Length")
             return {}
         try:
             ln = int(raw_len)
@@ -2140,8 +2143,39 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _check_origin(self):
+        """Localhost guard: a browser page or a DNS-rebound name must not drive this router.
+
+        Host   — when present it must be a loopback name (blocks DNS rebinding: a page
+                 from evil.example resolving to 127.0.0.1 sends Host: evil.example).
+        Origin — when a browser sends it, its host must be loopback too (blocks a
+                 cross-origin page from POSTing to 127.0.0.1 with a "simple" text/plain
+                 request, which no CORS preflight would stop).
+        Missing headers pass: curl / SDKs / HTTP-1.0 clients send no Origin.
+        """
+        def _hostname(value):
+            v = (value or "").strip().lower()
+            if "@" in v:
+                v = v.rsplit("@", 1)[1]
+            if v.startswith("["):
+                return v.split("]", 1)[0] + "]"
+            return v.split(":", 1)[0]
+
+        host = _hostname(self.headers.get("Host"))
+        if host and host not in ("127.0.0.1", "localhost", "[::1]"):
+            raise _HttpError(403, "forbidden Host %r — this router only answers "
+                                  "localhost" % self.headers.get("Host"))
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            parts = origin.split("://", 1)
+            oh = _hostname(parts[1].split("/", 1)[0]) if len(parts) == 2 else ""
+            if oh not in ("127.0.0.1", "localhost", "[::1]"):
+                raise _HttpError(403, "cross-origin request blocked — this router "
+                                      "only answers localhost pages")
+
     def do_GET(self):
         try:
+            self._check_origin()
             return self._do_get()
         except _HttpError as e:
             return self._send(e.status, {"error": e.message})
@@ -2152,6 +2186,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
+            self._check_origin()
             return self._do_post()
         except _HttpError as e:
             return self._send(e.status, {"error": e.message})

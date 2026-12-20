@@ -3660,13 +3660,13 @@ class TestV1101Hardening(unittest.TestCase):
     def _post_raw(self, path, body):
         data = json.dumps(body).encode()
         return self._raw(
-            b"POST " + path.encode() + b" HTTP/1.1\r\nHost: x\r\n"
+            b"POST " + path.encode() + b" HTTP/1.1\r\nHost: localhost\r\n"
             b"Content-Type: application/json\r\nContent-Length: "
             + str(len(data)).encode() + b"\r\n\r\n" + data)
 
     # --- F1: bad input is answered, never dropped ---------------------------
     def test_invalid_content_length_is_400_not_a_dropped_connection(self):
-        out = self._raw(b"POST /api/test HTTP/1.1\r\nHost: x\r\n"
+        out = self._raw(b"POST /api/test HTTP/1.1\r\nHost: localhost\r\n"
                         b"Content-Length: abc\r\n\r\n")
         self.assertTrue(out.startswith(b"HTTP/1.0 400"), out[:120])
         self.assertIn(b"invalid Content-Length", out)
@@ -3714,7 +3714,7 @@ class TestV1101Hardening(unittest.TestCase):
     def test_unexpected_exception_becomes_500_json_not_a_dropped_socket(self):
         with open(mr.ROWS_PATH, "w") as f:
             f.write("{not json")
-        out = self._raw(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+        out = self._raw(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
         self.assertTrue(out.startswith(b"HTTP/1.0 500"), out[:120])
         self.assertIn(b"internal error", out)
 
@@ -3723,7 +3723,7 @@ class TestV1101Hardening(unittest.TestCase):
         saved = mr.MAX_BODY_BYTES
         mr.MAX_BODY_BYTES = 64
         try:
-            out = self._raw(b"POST /api/test HTTP/1.1\r\nHost: x\r\n"
+            out = self._raw(b"POST /api/test HTTP/1.1\r\nHost: localhost\r\n"
                             b"Content-Length: 100000\r\n\r\n")
         finally:
             mr.MAX_BODY_BYTES = saved
@@ -3752,7 +3752,7 @@ class TestV1101Hardening(unittest.TestCase):
             self.assertLess(elapsed, 3.0)
 
             s = socket.create_connection(("127.0.0.1", port), timeout=5)
-            s.sendall(b"POST /api/test HTTP/1.1\r\nHost: x\r\n"
+            s.sendall(b"POST /api/test HTTP/1.1\r\nHost: localhost\r\n"
                       b"Content-Length: 50\r\n\r\n")   # body never arrives
             s.settimeout(4)
             t0 = time.time()
@@ -3856,3 +3856,83 @@ class TestOAuthListState(unittest.TestCase):
     def test_no_expiry_token_reads_connected(self):
         p = self._run({"access_token": "t", "expires_at": 0})
         self.assertIn("connected", p.stdout)
+
+
+class TestV1103LocalhostGuard(unittest.TestCase):
+    """1.10.3: a browser page / DNS-rebound name must not drive the router."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        rows = os.path.join(self.tmp.name, "rows.json")
+        with open(rows, "w") as f:
+            json.dump([
+                {"name": "r1", "base": "https://x1/v1", "model": "m1", "key": "K"},
+            ], f)
+        self._saved = (mr.ROWS_PATH, mr.OAUTH_PROFILES_PATH, mr.OAUTH_PATH)
+        mr.ROWS_PATH = rows
+        mr.OAUTH_PROFILES_PATH = os.path.join(self.tmp.name, "none.json")
+        mr.OAUTH_PATH = os.path.join(self.tmp.name, "none2.json")
+        self.srv = HTTPServer(("127.0.0.1", 0), mr.Handler)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        (mr.ROWS_PATH, mr.OAUTH_PROFILES_PATH, mr.OAUTH_PATH) = self._saved
+        self.tmp.cleanup()
+
+    def _raw(self, payload, timeout=6):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
+        s.sendall(payload)
+        s.settimeout(timeout)
+        out = b""
+        try:
+            while True:
+                d = s.recv(65536)
+                if not d:
+                    break
+                out += d
+        except socket.timeout:
+            pass
+        s.close()
+        return out
+
+    def test_foreign_host_header_is_403(self):
+        out = self._raw(b"GET /api/state HTTP/1.1\r\nHost: evil.example:8790\r\n\r\n")
+        self.assertTrue(out.startswith(b"HTTP/1.0 403"), out[:120])
+        self.assertIn(b"forbidden Host", out)
+
+    def test_loopback_host_headers_pass(self):
+        for host in (b"127.0.0.1:8790", b"localhost:8790", b"127.0.0.1", b"localhost"):
+            out = self._raw(b"GET /health HTTP/1.1\r\nHost: " + host + b"\r\n\r\n")
+            self.assertTrue(out.startswith(b"HTTP/1.0 200"), (host, out[:100]))
+
+    def test_missing_host_header_passes(self):
+        out = self._raw(b"GET /health HTTP/1.1\r\n\r\n")
+        self.assertTrue(out.startswith(b"HTTP/1.0 200"), out[:100])
+
+    def test_cross_origin_post_is_403(self):
+        body = b'{"provider":"x"}'
+        out = self._raw(
+            b"POST /api/refresh HTTP/1.1\r\nHost: 127.0.0.1:8790\r\n"
+            b"Origin: https://evil.example\r\nContent-Type: text/plain\r\n"
+            b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        self.assertTrue(out.startswith(b"HTTP/1.0 403"), out[:120])
+        self.assertIn(b"cross-origin", out)
+
+    def test_origin_null_is_403(self):
+        out = self._raw(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:8790\r\n"
+                        b"Origin: null\r\n\r\n")
+        self.assertTrue(out.startswith(b"HTTP/1.0 403"), out[:120])
+
+    def test_localhost_origin_passes(self):
+        out = self._raw(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:8790\r\n"
+                        b"Origin: http://localhost:3000\r\n\r\n")
+        self.assertTrue(out.startswith(b"HTTP/1.0 200"), out[:120])
+
+    def test_chunked_body_answers_411(self):
+        out = self._raw(b"POST /api/test HTTP/1.1\r\nHost: 127.0.0.1:8790\r\n"
+                        b"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+        self.assertTrue(out.startswith(b"HTTP/1.0 411"), out[:120])
+        self.assertIn(b"Content-Length", out)

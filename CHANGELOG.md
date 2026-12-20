@@ -12,6 +12,34 @@ OpenAI-compatible request/response shape, the endpoint, or the install command);
 for backward-compatible features (new providers, classes, dashboard capability, CLI verbs);
 **PATCH** for fixes only.
 
+## [1.10.3] — 2026-12-21
+
+Security hardening from the pass-2 audit: the localhost router now refuses to be driven
+by a web page or a rebound DNS name.
+
+### Fixed
+
+- **Cross-origin browser requests are refused (403).** The server had no Origin check:
+  a malicious page could POST to `http://127.0.0.1:8790/api/remove` (or /api/add,
+  /api/disable, /v1/chat/completions) with `Content-Type: text/plain` — a "simple"
+  request no CORS preflight blocks — and the router executed it (verified live:
+  `Origin: https://evil.example` + text/plain POST → 200). Any `Origin` whose host is
+  not localhost now gets 403 "cross-origin request blocked". Non-browser clients
+  (curl, SDKs) send no Origin and are unaffected; a localhost page origin is allowed.
+- **DNS rebinding is refused (403).** Any `Host` header other than a loopback name
+  (`127.0.0.1`, `localhost`, `[::1]`) now gets 403 "forbidden Host" — a page from a
+  domain that resolves to 127.0.0.1 can no longer talk to the router with its own
+  Host. A missing Host (HTTP/1.0 clients) still passes.
+- **A chunked request body gets a clear 411** ("chunked request bodies are not
+  supported — send a Content-Length") instead of being treated as an empty body and
+  answered with a confusing 404.
+
+### Tests
+
+- `TestV1103LocalhostGuard` (7 tests): foreign Host 403, loopback Host variants pass,
+  cross-origin Origin 403, Origin null 403, localhost Origin passes, no-Origin passes,
+  chunked body 411.
+
 ## [1.10.2] — 2026-12-21
 
 Docs truth pass + small fixes from the same v1.x core audit.

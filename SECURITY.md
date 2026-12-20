@@ -17,6 +17,11 @@ interface, not an authentication layer.
 
 - **Loopback only.** The server binds `127.0.0.1`. It is not reachable from the
   network unless someone deliberately rebinds or forwards it.
+- **Browser and DNS-rebinding requests are refused (1.10.3).** A request whose
+  `Host` header is not a loopback name gets 403 (a domain resolving to 127.0.0.1
+  cannot drive the router), and a request carrying a non-localhost `Origin` gets
+  403 (a web page cannot POST to 127.0.0.1 with a "simple" text/plain request).
+  Non-browser clients (curl, SDKs) send no Origin and are unaffected.
 - **No server authentication, by design.** Any local process that can reach
   `127.0.0.1:8790` can use the pool and read row metadata (`/api/state` exposes row
   names, bases, model ids and key *sources* — never key values). On a shared
