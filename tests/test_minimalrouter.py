@@ -3936,3 +3936,42 @@ class TestV1103LocalhostGuard(unittest.TestCase):
                         b"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
         self.assertTrue(out.startswith(b"HTTP/1.0 411"), out[:120])
         self.assertIn(b"Content-Length", out)
+
+
+class TestV1104RefreshLog(unittest.TestCase):
+    """1.10.4: a successful OAuth refresh leaves a log line (only failures did)."""
+
+    def test_successful_refresh_logs_ok_line(self):
+        tmp = tempfile.mkdtemp()
+        saved = {a: getattr(mr, a) for a in
+                 ("OAUTH_PATH", "OAUTH_PROFILES_PATH", "MR_HOME", "LOG_PATH")}
+        oldtok, newtok = "ol" + "d", "ne" + "w"
+        try:
+            mr.MR_HOME = tmp
+            mr.OAUTH_PATH = os.path.join(tmp, "oauth.json")
+            mr.OAUTH_PROFILES_PATH = os.path.join(tmp, "oauth-providers.json")
+            mr.LOG_PATH = os.path.join(tmp, "minimalrouter.log")
+            json.dump({"mock": {"label": "Mock", "refresh_url": "https://r/refresh"}},
+                      open(mr.OAUTH_PROFILES_PATH, "w"))
+            json.dump({"mock": {"access_token": oldtok, "refresh_token": "rt",
+                                "expires_at": time.time() - 10}},
+                      open(mr.OAUTH_PATH, "w"))
+
+            class FakeResp:
+                def read(self):
+                    return json.dumps({"access_token": newtok,
+                                       "expires_in": 3600}).encode()
+
+            old = mr.urllib.request.urlopen
+            mr.urllib.request.urlopen = lambda req, timeout=30: FakeResp()
+            try:
+                ok, msg, tok = mr._oauth_refresh_generic("mock", force=True)
+            finally:
+                mr.urllib.request.urlopen = old
+            self.assertTrue(ok)
+            self.assertEqual(tok, newtok)
+            blob = open(mr.LOG_PATH).read()
+            self.assertIn("OAUTH-REFRESH mock ok", blob)
+        finally:
+            for a, v in saved.items():
+                setattr(mr, a, v)

@@ -12,6 +12,23 @@ OpenAI-compatible request/response shape, the endpoint, or the install command);
 for backward-compatible features (new providers, classes, dashboard capability, CLI verbs);
 **PATCH** for fixes only.
 
+## [1.10.4] — 2026-12-21
+
+Pass-2 audit closure: the Python 3.8 claim is now CI-tested, and a successful OAuth
+refresh is logged.
+
+### Fixed
+
+- **CI now tests Python 3.8, 3.9 and 3.10 as well** (on ubuntu-22.04) — the README's
+  "Python 3.8+" claim was only covered by 3.11–3.14. The matrix now runs 3.8–3.14.
+- **A successful OAuth token refresh now writes a log line** (`OAUTH-REFRESH <id> ok
+  (new expiry in N s)`); before, only failures were logged, so a rotation was
+  invisible in the log.
+
+### Tests
+
+- `TestV1104RefreshLog` — asserts the success line. 312 tests.
+
 ## [1.10.3] — 2026-12-21
 
 Security hardening from the pass-2 audit: the localhost router now refuses to be driven

@@ -85,7 +85,7 @@ except ImportError:  # platform without curses -> main() degrades to serve
 # CHANGELOG and the git tag all derive from this one line. MAJOR.MINOR.PATCH per
 # semver.org: MAJOR on a breaking client contract, MINOR on backward-compatible
 # features, PATCH on fixes.
-__version__ = "1.10.3"
+__version__ = "1.10.4"
 
 HOME = os.path.expanduser("~")
 MR_HOME = os.path.join(HOME, ".minimalrouter")
@@ -706,6 +706,8 @@ def _oauth_refresh_generic(provider, timeout=30, force=False):
         rec["expires_at"] = time.time() + float(d.get("expires_in", 3600))
         auth[provider] = rec
         write_oauth(auth)
+        log("OAUTH-REFRESH %s ok (new expiry in %s s)"
+            % (provider, int(float(d.get("expires_in", 3600)))))
         return True, "refreshed (new expiry in %s s)" % int(float(d.get("expires_in", 3600))), new
 
 
