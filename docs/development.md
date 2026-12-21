@@ -29,8 +29,8 @@ suite on Python 3.8-3.14 (3.8-3.10 on ubuntu-22.04, 3.11-3.14 on ubuntu-latest; 
 dashboard tests skip when textual is absent, so the
 core job stays zero-dep), an install-smoke job that runs `install.sh` from the
 checkout into a throwaway HOME and asserts the curses fallback without textual,
-an `install-smoke-windows` job that runs `install.ps1` on `windows-latest` and
-asserts the `.cmd` launcher + bridge asset, and a `dashboard` job that installs
+an `install-smoke-windows` job that runs `install.ps1` on `windows-latest` — both the
+`-File` path and the `irm | iex` path — and asserts the `.cmd` launcher + bridge asset, and a `dashboard` job that installs
 textual and runs the full suite plus a headless Textual-board smoke.
 
 ## The Mission Control dashboard (bundled by the installer)

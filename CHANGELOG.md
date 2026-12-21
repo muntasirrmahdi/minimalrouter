@@ -12,6 +12,24 @@ OpenAI-compatible request/response shape, the endpoint, or the install command);
 for backward-compatible features (new providers, classes, dashboard capability, CLI verbs);
 **PATCH** for fixes only.
 
+## [1.10.5] — 2026-12-21
+
+Installer fix: the documented one-line Windows install now works.
+
+### Fixed
+
+- **`install.ps1` failed when run through the documented `irm … | iex` one-liner.**
+  `Fetch` built its local-checkout lookup path with `Join-Path $PSScriptRoot $Rel`, but
+  inside `irm | iex` there is no script file, so `$PSScriptRoot` is empty and PowerShell
+  stopped with `Cannot bind argument to parameter 'Path' because it is an empty string.`
+  before downloading anything. `Fetch` now skips the local lookup when `$PSScriptRoot`
+  is unset; a checkout run (`-File .\install.ps1`) behaves exactly as before.
+
+### Tests
+
+- The Windows CI job now also installs through the `iex` path (script text, no script
+  file) — the previous `-File`-only smoke never exercised it.
+
 ## [1.10.4] — 2026-12-21
 
 Pass-2 audit closure: the Python 3.8 claim is now CI-tested, and a successful OAuth

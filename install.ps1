@@ -22,10 +22,11 @@ $Bin = Join-Path $HomeDir ".local\bin"
 function Say([string]$Text) { Write-Host $Text }
 
 function Fetch([string]$Rel) {
-    $local = Join-Path $PSScriptRoot $Rel
+    $local = $null
+    if ($PSScriptRoot) { $local = Join-Path $PSScriptRoot $Rel }
     $dst = Join-Path $Dest $Rel
     New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
-    if (Test-Path $local) {
+    if ($local -and (Test-Path $local)) {
         Copy-Item -Force $local $dst
     } else {
         Invoke-WebRequest -UseBasicParsing -Uri "$Raw/$Rel" -OutFile $dst

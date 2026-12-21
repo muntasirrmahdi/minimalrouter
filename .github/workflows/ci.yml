@@ -148,3 +148,17 @@ jobs:
           if (-not (Test-Path "$root\doctor.json")) { throw "doctor produced no JSON" }
           Write-Host "native Windows install smoke OK"
           exit 0
+      - name: Native Windows install via the iex path (clean home)
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "mr-home-iex"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $env:USERPROFILE = $root
+          $env:HOME = $root
+          Invoke-Expression (Get-Content -Raw .\install.ps1)
+          & "$root\.local\bin\minimalrouter.cmd" -v
+          if ($LASTEXITCODE -ne 0) { throw "launcher exited $LASTEXITCODE" }
+          $engine = Join-Path $root ".minimalrouter\minimalrouter.py"
+          if (-not (Test-Path $engine)) { throw "engine missing after iex-path install" }
+          Write-Host "iex-path install smoke OK"
+          exit 0
