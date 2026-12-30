@@ -37,7 +37,7 @@ jobs:
       - name: Syntax and JSON integrity
         run: |
           python -m py_compile minimalrouter.py minimalrouter_dashboard.py
-          python -c "import json, glob; [json.load(open(f)) for f in glob.glob('*.json')]"
+          python -c "import json, glob; [json.load(open(f)) for f in glob.glob('*.json') + glob.glob('presets/*.json')]"
           sh -n install.sh
       - name: Offline unit tests (stdlib, zero network)
         run: python -m unittest discover -s tests -v
@@ -60,6 +60,8 @@ jobs:
           test -f "$FAKE_HOME/.minimalrouter/minimalrouter.py"
           test -f "$FAKE_HOME/.minimalrouter/minimalrouter_dashboard.py"
           test -f "$FAKE_HOME/.minimalrouter/bridges/zcode-identity.json"
+          # the core ships no presets: a fresh install has no registry file
+          test ! -e "$FAKE_HOME/.minimalrouter/provider-registry.json"
           cmp minimalrouter.py "$FAKE_HOME/.minimalrouter/minimalrouter.py"
           cmp minimalrouter_dashboard.py "$FAKE_HOME/.minimalrouter/minimalrouter_dashboard.py"
           # the installer must have created the dashboard venv WITH textual

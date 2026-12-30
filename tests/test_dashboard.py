@@ -2013,3 +2013,56 @@ class TestV1100Meters(unittest.TestCase):
                                      "fail_streak": 1, "retry_at": _t.time() + 30}}
         line = app.row_line(r, False).plain
         self.assertIn("COOL 30s", line)
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual not installed")
+class TestPresetsKeyV1110(unittest.TestCase):
+    """1.11.0: board key x installs the presets pack (the core ships none)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.d = _load()
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls._old = (cls.d.MR_HOME, cls.d.PREF_PATH, cls.d.LOG_PATH)
+        cls.d.MR_HOME = cls._tmp.name
+        cls.d.PREF_PATH = os.path.join(cls._tmp.name, "dashboard.json")
+        cls.d.LOG_PATH = os.path.join(cls._tmp.name, "minimalrouter.log")
+        with open(cls.d.PREF_PATH, "w") as f:
+            json.dump({"theme": "midnight", "dense": False, "motion": True}, f)
+
+    @classmethod
+    def tearDownClass(cls):
+        (cls.d.MR_HOME, cls.d.PREF_PATH, cls.d.LOG_PATH) = cls._old
+        cls._tmp.cleanup()
+
+    def test_x_installs_the_presets_pack(self):
+        d = self.d
+        app = d.MissionControl(port=8799)
+        calls = []
+
+        def fake_api(method, path, body=None, timeout=30):
+            calls.append((method, path))
+            if path == "/api/presets/install":
+                return {"ok": True, "installed": 7, "kept": 0}
+            return {"rows": [], "models": 0, "stats": {}, "probe": {},
+                    "proc": None, "version": "1.11.0", "presets": 0}
+        app.api = fake_api
+
+        async def go():
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause(0.4)
+                await pilot.press("x")
+                await pilot.pause(0.6)
+                toast = app.toast
+                await pilot.press("q")
+                await pilot.pause(0.2)
+            return toast
+
+        toast = asyncio.run(go())
+        self.assertIn(("POST", "/api/presets/install"), calls)
+        self.assertIn("installed 7 presets", toast)
+
+    def test_the_help_modal_names_the_presets_key(self):
+        src = (ROOT / "minimalrouter_dashboard.py").read_text()
+        help_body = src.split("class HelpScreen", 1)[1].split("\nclass ", 1)[0]
+        self.assertIn("install the presets pack", help_body)

@@ -85,7 +85,7 @@ except ImportError:  # platform without curses -> main() degrades to serve
 # CHANGELOG and the git tag all derive from this one line. MAJOR.MINOR.PATCH per
 # semver.org: MAJOR on a breaking client contract, MINOR on backward-compatible
 # features, PATCH on fixes.
-__version__ = "1.10.5"
+__version__ = "1.11.0"
 
 HOME = os.path.expanduser("~")
 MR_HOME = os.path.join(HOME, ".minimalrouter")
@@ -222,7 +222,11 @@ OAUTH_PROFILES_PATH = os.path.join(MR_HOME, "oauth-providers.json")
 OAUTH_EXAMPLE_PATH = os.path.join(MR_HOME, "oauth-providers.example.json")
 # Extensible data file: name -> {label, base_url, models, api_mode?}.
 # Not a whitelist — anyone can append an entry here or in the repo. No secrets.
+# The core ships NO presets: this file starts empty and `minimalrouter presets
+# install` fills it from the presets pack (PRESETS_PACK_REL, a separate data
+# file in the repo). Optional on purpose — the generic paste-a-URL path stands.
 PROVIDER_REGISTRY_PATH = os.path.join(MR_HOME, "provider-registry.json")
+PRESETS_PACK_REL = "presets/provider-registry.json"
 
 
 def write_oauth_profiles(profiles):
@@ -2246,6 +2250,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "probe": prog,
                                     "proc": proc_stats(),
                                     "version": __version__,
+                                    "presets": len(read_provider_registry()),
                                     "port": PORT})
         if p in ("/v1/models", "/models"):
             bm = BY_MODEL(enabled_rows())
@@ -2287,6 +2292,14 @@ class Handler(BaseHTTPRequestHandler):
                 ok, msg = oauth_refresh(p_id)
                 out.append({"provider": p_id, "ok": ok, "message": msg})
             return self._send(200, {"results": out})
+        if p == "/api/presets/install":
+            try:
+                installed, kept = install_presets()
+            except Exception as e:
+                return self._send(400, {"ok": False, "error": "%s: %s"
+                                        % (type(e).__name__, e)})
+            return self._send(200, {"ok": True, "installed": installed,
+                                    "kept": kept})
         if p == "/api/test":
             base = _str_field(body, "base")
             key = _str_field(body, "key")
@@ -3097,8 +3110,8 @@ def _curses_main(stdscr, port):
         # ---- status + legend -------------------------------------------
         _putw(stdscr, h - 2, " " + status, w, curses.A_BOLD)
         _putw(stdscr, h - 1,
-              " up/down select  t test  a add  d delete  r refresh token  "
-              "q quit (stops server)  Esc cancel", w, curses.A_DIM)
+              " up/down select  t test  a add  x presets  d delete  r refresh "
+              "token  q quit (stops server)  Esc cancel", w, curses.A_DIM)
         stdscr.refresh()
 
         ch = stdscr.getch()
@@ -3145,6 +3158,12 @@ def _curses_main(stdscr, port):
         elif ch in (ord("a"), ord("A")):
             res = _add_flow(stdscr)
             status = res or "add cancelled"
+        elif ch in (ord("x"), ord("X")):
+            res = api_post("/api/presets/install", {})
+            if res.get("ok"):
+                status = "installed %d presets" % int(res.get("installed", 0))
+            else:
+                status = "presets: %s" % str(res.get("error", "install failed"))[:60]
         elif ch in (ord("d"), ord("D")):
             if rows:
                 row = rows[sel]
@@ -3466,6 +3485,9 @@ Usage:
   minimalrouter oauth list   profiles with class + connection state
   minimalrouter oauth <id>   sign in to that provider (device code)
   minimalrouter oauth rm <id>  delete a profile and its token
+  minimalrouter presets install  install the presets pack (the core ships none)
+  minimalrouter presets status   show what presets are installed
+  minimalrouter presets remove   remove every installed preset
   minimalrouter refresh [id] refresh OAuth token(s) now (all, or one provider)
   minimalrouter stop         stop the running server/dashboard by verified PID
   minimalrouter doctor       self-diagnose this install (never spends a token)
@@ -3507,6 +3529,7 @@ Mission Control keys:
   r        refresh row token R      refresh ALL OAuth tokens
   f        re-fetch catalogs (learns model ids + context windows)
   a        add a row         d      delete marked/cursor row (press twice = confirm)
+  x        install the presets pack (provider presets are NOT shipped with the core)
   y        copy MODEL id     Y      copy row name      u  copy base URL
            (untruncated — the table clips long ids to fit the column)
   e        disable/enable marked/cursor row (routing skips disabled rows)
@@ -3526,8 +3549,8 @@ Mission Control keys:
 
 Curses fallback keys:
   up/down  select row     t  re-test row      a  add a row
-  d        delete row     r  refresh          q  quit (stops the server)
-  Esc      cancel a prompt
+  d        delete row     r  refresh          x  install presets
+  q        quit (stops the server)            Esc  cancel a prompt
 
 Add a row: run `minimalrouter`, press a, paste base URL + API key. Leave the
 model empty and the base's own /v1/models is fetched and added (up to 25 ids);
@@ -3538,11 +3561,17 @@ User-Agent in the optional UA field.
 
 Add an OAuth provider: `minimalrouter oauth add`, then `minimalrouter oauth <id>`.
 
+Presets (name -> base URL / login endpoints) are NOT shipped with the core.
+Install the optional pack: `minimalrouter presets install` (board key x).
+After that `oauth add <name>` knows the tool; without it, paste the base URL.
+
 Files:
   ~/.minimalrouter/rows.json           rows: {name, base, model, key_env|key,
                                               aliases?, disabled?, context_length?}
   ~/.minimalrouter/oauth-providers.json optional generic device-flow profiles
   ~/.minimalrouter/oauth.json           local OAuth tokens (chmod 600)
+  ~/.minimalrouter/provider-registry.json  installed presets — empty unless
+                                              `minimalrouter presets install`
   ~/.minimalrouter/minimalrouter.log   per-request OK/FAIL log
 """ % PORT
 
@@ -3952,11 +3981,12 @@ def _repin_launcher():
 
 
 def _rich_registry_copy():
-    data, _ = _repo_or_remote_file("provider-registry.json")
+    """The presets pack copy that doctor repairs a clobbered registry from."""
+    data, _ = _repo_or_remote_file(PRESETS_PACK_REL)
     d = json.loads(data.decode("utf-8", "replace"))
     prov = d.get("providers", d) if isinstance(d, dict) else {}
     if not isinstance(prov, dict) or not prov:
-        raise ValueError("repo registry is empty or malformed")
+        raise ValueError("presets pack is empty or malformed")
     return prov
 
 
@@ -4001,6 +4031,76 @@ def merge_registry_entry(registry, pid, label, base_url, models, api_mode=None):
         entry["api_mode"] = api_mode
     registry[pid] = entry
     return registry
+
+
+def _write_provider_registry(providers):
+    """Atomic write of the local provider registry (name -> entry map)."""
+    os.makedirs(MR_HOME, exist_ok=True)
+    tmp = PROVIDER_REGISTRY_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"providers": providers}, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, PROVIDER_REGISTRY_PATH)
+    try:
+        os.chmod(PROVIDER_REGISTRY_PATH, 0o644)
+    except OSError:
+        pass
+
+
+def read_presets_pack():
+    """Load and validate the presets pack (presets/provider-registry.json).
+
+    The pack is plain data in the registry's own shape. A malformed pack fails
+    loudly — one broken entry must not half-install the set.
+    """
+    data, _src = _repo_or_remote_file(PRESETS_PACK_REL)
+    d = json.loads(data.decode("utf-8", "replace"))
+    prov = d.get("providers", d) if isinstance(d, dict) else None
+    if not isinstance(prov, dict) or not prov:
+        raise ValueError("presets pack is empty or malformed")
+    for pid, entry in prov.items():
+        if not isinstance(entry, dict) or not entry.get("base_url"):
+            raise ValueError("presets pack entry %r has no base_url" % pid)
+    return prov
+
+
+def install_presets():
+    """Install/refresh the presets pack into the local provider registry.
+
+    Pack entries are authoritative for the ids the pack defines; entries the
+    user added themselves (ids outside the pack) are kept. Returns
+    (installed, kept): pack entries written, own entries kept.
+    """
+    pack = read_presets_pack()
+    live = read_provider_registry()
+    merged = {pid: dict(entry) for pid, entry in pack.items()}
+    kept = 0
+    for pid, entry in live.items():
+        if pid not in merged and isinstance(entry, dict):
+            merged[pid] = entry
+            kept += 1
+    _backup_if_exists(PROVIDER_REGISTRY_PATH)
+    _write_provider_registry(merged)
+    return len(pack), kept
+
+
+def remove_presets():
+    """Empty the local registry (a backup of the old file is kept).
+
+    Returns the number of entries removed.
+    """
+    live = read_provider_registry()
+    if not live:
+        return 0
+    _backup_if_exists(PROVIDER_REGISTRY_PATH)
+    _write_provider_registry({})
+    return len(live)
+
+
+def presets_status():
+    """(count, sorted ids) of the presets currently installed."""
+    reg = read_provider_registry()
+    return len(reg), sorted(reg)
 
 
 def doctor(fix=False, as_json=False, coverage=False):
@@ -4447,11 +4547,12 @@ def doctor(fix=False, as_json=False, coverage=False):
     reg = read_provider_registry()
     registry_needs_fix = False
     if not reg:
-        add("FAIL", "provider registry", "empty, missing or unparseable",
-            "restore provider-registry.json from the repo. The `oauth add` flow "
-            "rewrites it to a minimal shape and the device-flow fields are lost",
-            check_id="registry-fields")
-        registry_needs_fix = True
+        # The core ships NO presets: an empty registry is the normal state for a
+        # fresh install. The pack is optional — the generic paste-a-URL path
+        # needs no registry at all.
+        add("OK", "provider registry",
+            "no presets installed (the core ships none — optional pack: "
+            "`minimalrouter presets install`)")
     else:
         thin = [p for p, e in sorted(reg.items()) if not (e or {}).get("base_url")]
         no_flow = [p for p in sorted(profiles)
@@ -4459,29 +4560,31 @@ def doctor(fix=False, as_json=False, coverage=False):
                    or not (reg.get(p) or {}).get("token_url")]
         if thin:
             add("FAIL", "provider registry", "entries without base_url: %s"
-                % ", ".join(thin), "restore the rich copy from the repo",
+                % ", ".join(thin), "re-install the presets pack: "
+                "minimalrouter presets install",
                 check_id="registry-fields")
             registry_needs_fix = True
         else:
-            add("OK", "provider registry", "%d providers, every entry has a "
+            add("OK", "provider registry", "%d presets, every entry has a "
                 "base_url" % len(reg))
         if no_flow:
             add("WARN", "provider registry",
                 "device-flow fields lost for: %s" % ", ".join(no_flow),
                 "`oauth add` rewrote this file to a minimal shape. Those "
-                "profiles cannot be signed in again after expiry — restore the "
-                "repo copy of provider-registry.json",
+                "profiles cannot be signed in again after expiry — re-install "
+                "the pack: minimalrouter presets install (doctor --fix does it)",
                 check_id="registry-fields")
             registry_needs_fix = True
     if fix and registry_needs_fix:
         try:
             n = _restore_registry_fields()
             add("OK", "fix applied",
-                "restored provider-registry.json fields from the repo (%d entries)" % n,
+                "restored provider-registry.json fields from the presets pack "
+                "(%d entries)" % n,
                 "", kind="repair", auto_fixed=True)
         except Exception as e:
             add("WARN", "fix", "registry not restored: %s" % e,
-                "restore it manually from the repo copy", kind="repair")
+                "run it yourself: minimalrouter presets install", kind="repair")
 
     # ---------------------------------------------------------- prefs
     prefs_path = os.path.join(MR_HOME, "dashboard.json")
@@ -4977,6 +5080,34 @@ def main():
         except Exception as e:
             print("OAuth failed: %s" % e)
             return 1
+    if args and args[0].lower() == "presets":
+        sub = args[1].lower() if len(args) > 1 else "status"
+        if sub in ("install", "update"):
+            try:
+                installed, kept = install_presets()
+            except Exception as e:
+                print("presets install failed: %s: %s" % (type(e).__name__, e))
+                return 1
+            print("installed %d presets%s" % (
+                installed,
+                (" (%d of your own entries kept)" % kept) if kept else ""))
+            print("next: `minimalrouter oauth add <name>` now knows their base "
+                  "URL and device-flow endpoints")
+            return 0
+        if sub == "remove":
+            n = remove_presets()
+            print(("removed %d presets" % n) if n else "no presets installed")
+            return 0
+        if sub == "status":
+            n, names = presets_status()
+            if not n:
+                print("0 presets installed — the core ships none. "
+                      "Install the pack: minimalrouter presets install")
+            else:
+                print("%d presets installed: %s" % (n, ", ".join(names)))
+            return 0
+        print("Usage: minimalrouter presets [install|status|remove]")
+        return 2
     if args and args[0].lower() == "stop":
         n, msg = stop_server()
         print("MinimalRouter: " + msg)

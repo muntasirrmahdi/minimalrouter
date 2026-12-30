@@ -12,6 +12,45 @@ OpenAI-compatible request/response shape, the endpoint, or the install command);
 for backward-compatible features (new providers, classes, dashboard capability, CLI verbs);
 **PATCH** for fixes only.
 
+## [1.11.0] — 2026-12-31
+
+Presets leave the core: the provider registry is now an optional pack you install.
+
+### Changed
+
+- **The core ships no presets.** The repo's `provider-registry.json` moved to
+  `presets/provider-registry.json` (the presets pack); the installers no longer
+  seed `~/.minimalrouter/provider-registry.json`, so a fresh install has no
+  provider list at all. The generic paste-a-base-URL path (model list fetch,
+  protocol autodetect, test-before-save) is untouched.
+- `doctor`: an empty registry is the normal fresh-install state (OK, not FAIL);
+  the `--fix` repair path restores device-flow fields from the presets pack.
+
+### Added
+
+- **`minimalrouter presets install | status | remove`.** `install` fetches the
+  pack (local checkout first, else `main`), validates every entry (a pack entry
+  without `base_url` fails loudly and changes nothing) and merges it into the
+  local registry: pack entries win for the ids they define, entries you added
+  yourself are kept. A backup of the old registry is written first. `status`
+  lists what is installed; `remove` empties the file (a backup is kept).
+- **Board key `x`** (Mission Control and the curses fallback) and
+  `POST /api/presets/install` install the pack from inside the board
+  (`{ok, installed, kept}`). `/api/state` carries `presets` (installed count).
+  The empty board reads "no rows — press a to add one; x installs the presets pack".
+
+### Tests
+
+- `TestV1110PresetsPack` (11 tests): fresh-install empty, install merge + own
+  entries kept, backup kept, a malformed/empty pack rejected without touching the
+  registry, remove, status, the real checkout pack, the state count + the
+  `/api/presets/install` route, and the CLI in a throwaway HOME.
+- `TestDoctor.test_an_empty_registry_is_the_normal_fresh_install_state`.
+- `TestPresetsKeyV1110` (2 tests): board key `x` calls the route; the help modal
+  names the key.
+- CI: install-smoke asserts a fresh install has no `provider-registry.json`;
+  the JSON-integrity step also parses `presets/*.json`. 326 tests.
+
 ## [1.10.5] — 2026-12-21
 
 Installer fix: the documented one-line Windows install now works.

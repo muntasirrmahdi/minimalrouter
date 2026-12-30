@@ -67,8 +67,8 @@ fetch oauth-providers.example.json
 # sends an empty identity and the vendor answers 405 code 3012.
 mkdir -p "$DEST/bridges"
 fetch bridges/zcode-identity.json
-# Learned entries must survive an upgrade: seed the registry only once.
-if [ ! -f "$DEST/provider-registry.json" ]; then fetch provider-registry.json; fi
+# Presets are NOT installed by the core: no provider-registry.json is seeded.
+# The optional pack is one command away: minimalrouter presets install
 chmod 600 "$DEST/minimalrouter.py" 2>/dev/null || true
 # Existing users get the new OAuth-capable code, but their personal rows stay untouched.
 if [ -f "$DEST/oauth.json" ]; then chmod 600 "$DEST/oauth.json"; fi

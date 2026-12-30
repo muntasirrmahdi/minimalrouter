@@ -21,7 +21,7 @@ of every row in your terminal.
 | **Ordered fallback** | Rows sharing a model id form a chain. 401/402/403/429/5xx/timeout moves to the next row automatically, and the failure envelope carries the upstream's own error message. |
 | **Rate-limit discipline** | A 429 row records its `Retry-After` clock (both header forms) and re-enters the chain when it expires, instead of staying deferred forever. A bare 429 runs a jittered `0.5 * 2^n` curve capped at 8 s. Per-row concurrency defaults to 1 (0 = unlimited), and generic OAuth refresh is single-flight so a burst cannot replay a rotating token. |
 | **A real terminal dashboard** | Mission Control board out of the box: centered btop-class frame, block-pixel wordmark, 8 pixel-digit stat tiles (rows / models / serving / down / req-per-min / tokens-per-s / error % / uptime) that reconcile: serving + down + unprobed == rows, so no row is ever invisible, a dense table with provider, class, context window, latency, TPS, OK% and a live status vocabulary (OK/COOLDOWN/STALE/DEAD/GATED/EMPTY), multi-row marks with batch test/delete/park, a selected-row panel with TPS+CW gauges, a scrollable event tail, 14 themes (incl. Nous and Claude) + density + motion toggles. The board picks a layout tier from the live terminal height (wordmark and the detail panels scale down on short screens instead of clipping), pins every panel so the route table can never be starved, and `?` opens the full key reference as an overlay; the installer bundles it (Textual, in a dedicated venv), and if that setup isn't possible the core falls back to a stdlib curses board. |
-| **One-word provider connects** | A name-to-endpoint registry makes a known tool a single word: `oauth add`, type the name, approve in the browser. Unknown tools stay addable by pasting a base URL once. |
+| **One-word provider connects** | An optional presets pack (name → base URL / login endpoints) makes a known tool a single word: `oauth add`, type the name, approve in the browser. The core ships **no presets** — `minimalrouter presets install` (board key `x`) fetches the pack. Unknown tools stay addable by pasting a base URL once. |
 | **Native translators** | Providers that need a transformed request (Responses-only gateways, Anthropic-Messages plan lanes) route through sibling transports in the same file — endpoints and identity assets are data, not code. A `/v1/messages` shim lets Claude Code use the same pool. |
 | **Runs anywhere Python runs** | Linux, macOS, Windows (native `install.ps1` or WSL2). One file, Python 3.8+ (CI tests 3.8–3.14), no database, no web UI, nothing to configure beyond a JSON file of rows. |
 
@@ -102,8 +102,8 @@ Add your first provider from the dashboard:
 5. The row is tested first; nothing is saved unless a real completion passes
 
 Or connect an account instead of a key: `minimalrouter oauth add`, type the tool's
-name (known tools pre-fill from the registry), approve in the browser, and the
-profile's models join `/v1/models`.
+name (with the optional presets pack installed, known tools pre-fill from it),
+approve in the browser, and the profile's models join `/v1/models`.
 
 ## Three connection classes
 
@@ -173,6 +173,7 @@ at `POST /v1/messages`: request/response and SSE translation, including
 | `minimalrouter oauth add` | create a profile (registry name or a base URL once) |
 | `minimalrouter oauth <id>` | sign in: prints URL + code, waits for browser approval |
 | `minimalrouter oauth list` / `oauth rm <id>` | inspect / remove profiles |
+| `minimalrouter presets install` | install the optional presets pack (the core ships none) into `~/.minimalrouter/provider-registry.json`. `presets status` lists what is installed; `presets remove` empties it (a backup is kept) |
 | `minimalrouter doctor` | self-diagnose the install: launcher, venv, rows, OAuth expiry, registry, ports, perms — never spends a token |
 | `minimalrouter doctor --fix` | apply the safe reversible repairs: stale pidfile, `chmod 600` on secret files, launcher exec bit, launcher pin to an existing dashboard venv, missing dashboard module, missing zcode bridge asset, registry device-flow fields |
 | `minimalrouter fix` | same as `doctor --fix` |
@@ -185,7 +186,8 @@ Mission Control keys: Up/Down move the cursor (or scroll EVENTS when `Tab` has
 focused it), `space` marks rows, `t` tests the marked rows (the cursor row when
 nothing is marked), `T` tests every enabled row, `r`/`R` refresh one / all OAuth
 tokens, `f` re-fetches every catalog (learns context windows), `a` adds a row
-in-board, `d d` deletes (second press within 4s confirms), `e` disables/enables
+in-board, `x` installs the presets pack (the core ships none — the pack is
+fetched from the repo), `d d` deletes (second press within 4s confirms), `e` disables/enables
 marked rows (parked rows stay on the board, routing skips them), `y` copies the
 selected row's MODEL id untruncated (`Y` the row name, `u` the base URL) — the
 table clips long ids to fit the column, and drag-selecting one would copy the
@@ -198,7 +200,7 @@ opens pool totals since boot (requests, tokens, errors, avg ms), `?` help, `q` q
 a retry clock runs, and its since-boot `REQ · TOK · ERR` counters; a cooling row's
 STATUS reads `COOL 25s`.
 
-The curses fallback keeps: Up/Down, `t`, `a`, `d`, `r`, `q`, Esc.
+The curses fallback keeps: Up/Down, `t`, `a`, `x`, `d`, `r`, `q`, Esc.
 
 Board trouble? Run `minimalrouter doctor` outside the board: it diagnoses the
 install, never spends a token, and `minimalrouter fix` applies the safe repairs.
@@ -234,9 +236,10 @@ API key from your own machine. Provider logins are separate (OAuth profiles).
 | POST | `/v1/messages` | Anthropic Messages shim for Claude Code: request/response + SSE translation, tool_use/tool_result blocks; routes through the same row chain |
 | GET | `/v1/models` | every pooled model id |
 | GET | `/health` | rows, models, classes, disabled count, serving/blocked, port |
-| GET | `/api/state` | rows + per-row state (provider, cw, tps, ok%, requests/tokens/errors, quota, retry_at, disabled) + pool stats (req/min, tok/s, err%, uptime, since-boot totals, avg ms) + probe progress + version + `proc` (rss_mb, threads) — what the dashboard reads |
+| GET | `/api/state` | rows + per-row state (provider, cw, tps, ok%, requests/tokens/errors, quota, retry_at, disabled) + pool stats (req/min, tok/s, err%, uptime, since-boot totals, avg ms) + probe progress + version + `presets` (installed count) + `proc` (rss_mb, threads) — what the dashboard reads |
 | POST | `/api/test` | `{base, key, model}` probe, does not save |
 | POST | `/api/fetch_models` | `{base, key}` returns the provider's model ids |
+| POST | `/api/presets/install` | fetch the presets pack and merge it into the local registry; returns `{ok, installed, kept}` — the board key `x` calls this |
 | POST | `/api/add` | `{base, key, model?, name?, api_mode?, user_agent?}` tests, then saves. No model = fetch `/v1/models` and add the set (capped at 25 ids); one candidate must pass a real completion first |
 | POST | `/api/remove` | `{name}` |
 | POST | `/api/disable` | `{name, disabled?}` park/restore a row — routing skips parked rows |
@@ -283,8 +286,8 @@ Free upstreams rot independently of the router; the full, dated status table liv
 One file, three layers: a row chain (file rows + OAuth profile rows, read per
 request), a credential-class derivation that no label can spoof, and sibling
 transports for providers whose gateway needs a transformed body. Endpoints and
-identity assets are data (`provider-registry.json`, `oauth-providers.json`,
-`bridges/`), never provider names in code. Full map:
+identity assets are data (`presets/provider-registry.json` — the optional presets
+pack, `oauth-providers.json`, `bridges/`), never provider names in code. Full map:
 [docs/architecture.md](docs/architecture.md).
 
 ## Troubleshooting
@@ -306,7 +309,8 @@ identity assets are data (`provider-registry.json`, `oauth-providers.json`,
 ~/.minimalrouter/rows.json                    your rows (chmod 600)
 ~/.minimalrouter/rows.example.json            template copied on first install
 ~/.minimalrouter/oauth-providers.example.json generic OAuth profile template
-~/.minimalrouter/provider-registry.json       name -> base URL/model map (seeded once)
+~/.minimalrouter/provider-registry.json       installed presets — empty unless
+                                              `minimalrouter presets install` (optional)
 ~/.minimalrouter/oauth-providers.json         personal provider profiles
 ~/.minimalrouter/oauth.json                   local OAuth tokens (chmod 600)
 ~/.minimalrouter/minimalrouter.log            per-request OK/FAIL log (rotates at 5 MB)
@@ -331,8 +335,10 @@ Remove-Item -Recurse "$env:USERPROFILE\.minimalrouter"
 
 ## Roadmap
 
-- **2.0.0:** OAuth presets 6 → 15, and presets auto-materialise a profile (a MAJOR
-  contract change, not a patch). Each preset must be a real device flow, live-probed.
+- **2.0.0:** presets auto-materialise a profile (a MAJOR contract change, not a
+  patch). Presets live in the optional pack (`presets/provider-registry.json`), so
+  the list grows without a core release; each entry must be a real device flow,
+  live-probed.
 - **2.5+:** an in-box agent that can fix terminal problems, after its own spec.
 
 ## Contributing

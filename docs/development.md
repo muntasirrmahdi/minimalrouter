@@ -110,13 +110,15 @@ HOME="$FAKE_HOME" sh install.sh          # from a checkout: copies local files
 # or the public one-liner with HOME="$FAKE_HOME"
 ```
 
-Assert: installed engine sha == pushed `origin/main` engine sha; registry seeded;
-rows seeded with the keyless row first; `bridges/zcode-identity.json` present with
+Assert: installed engine sha == pushed `origin/main` engine sha; **no presets seeded**
+(`provider-registry.json` absent — the core ships none; `minimalrouter presets install`
+fetches the pack); rows seeded with the keyless row first;
+`bridges/zcode-identity.json` present with
 the expected size (3487 bytes / 3014-char stable prefix — an installer that skips
 the asset ships a silently broken zcode route); `-h` works; a keyless completion
-serves with zero keys; `oauth add` resolves a known tool from the registry and the
-device flow issues a real user code. Use a per-process `HOME=` env, never `export
-HOME=` in a persistent shell (it leaks into later git operations).
+serves with zero keys; with the pack installed, `oauth add` resolves a known tool
+from it and the device flow issues a real user code. Use a per-process `HOME=` env,
+never `export HOME=` in a persistent shell (it leaks into later git operations).
 
 ## Multi-op file edits
 

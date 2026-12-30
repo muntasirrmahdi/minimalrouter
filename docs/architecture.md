@@ -19,9 +19,10 @@ These are the invariants every change is reviewed against:
    box, and the core falls back to its curses board when that module or its dependency
    is absent or it crashes. The request path never touches it. Dev-only tooling
    (tests, CI lint) may use external tools; the shipped engine may not.
-2. **No provider names or endpoints in code.** Names live in
-   `provider-registry.json`; endpoints are discovered live or curated in
-   `oauth-providers.json` / the registry. The generic engine never knows a provider
+2. **No provider names or endpoints in code.** Names live in the presets pack
+   (`presets/provider-registry.json`, installed to `~/.minimalrouter/provider-registry.json`);
+   endpoints are discovered live or curated in `oauth-providers.json` / the registry.
+   The generic engine never knows a provider
    by name. (Named sibling transports — `chat_from_zcode`, `chat_from_omnirush` —
    are the one deliberate exception: they implement a vendor wire contract, and even
    there the base URL comes from row/profile data.)

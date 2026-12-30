@@ -27,7 +27,8 @@ are documented upstream gates or rationed free tiers.
   Provider logins are OAuth device flows, stored outside the repo.
 - No web UI and no desktop wrapper. The dashboard is the terminal.
 - OAuth support stays generic in CODE: no provider-specific logic, parsing or
-  endpoints hardcoded in the generic engine. `provider-registry.json` is the one
+  endpoints hardcoded in the generic engine. The presets pack
+  (`presets/provider-registry.json`) is the one
   allowed place where named tools live, because it is data, not logic. Named
   sibling transports (`chat_from_zcode`, `chat_from_omnirush`) implement vendor
   wire contracts and still take their base URL from data.
@@ -61,7 +62,7 @@ shas match. See `docs/development.md`.
 ```
 minimalrouter.py            the whole tool (engine + dashboard + lifecycle)
 install.sh                  one-liner installer (also installs from a checkout)
-provider-registry.json      public name -> base/models seed (data)
+presets/provider-registry.json  the optional presets pack (data) — NOT shipped by the core
 rows.example.json           install seed, keyless row first
 oauth-providers.example.json  generic profile template
 bridges/zcode-identity.json   vendor-inspected identity asset (data)
@@ -108,8 +109,8 @@ product choice.
 One tool at a time, under the standing rules in `docs/providers.md`: probe keyless
 first; primary source only (the tool's own code/docs); live-probe the device flow
 before adding; login-verified and routable are separate verdicts; ToS-risky
-providers stay out of the public seed. A registry entry is data — keep endpoints
-out of the engine.
+providers stay out of the public presets pack. A preset entry is data — keep
+endpoints out of the engine.
 
 ## Verification Before a PR
 

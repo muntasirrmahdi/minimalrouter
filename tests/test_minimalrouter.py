@@ -1955,6 +1955,17 @@ class TestDoctor(unittest.TestCase):
         self.assertIn("minimalrouter doctor --coverage", u)
         self.assertIn("minimalrouter fix", Path(mr.__file__).read_text(encoding="utf-8").split("def usage(", 1)[0])
 
+    def test_an_empty_registry_is_the_normal_fresh_install_state(self):
+        """1.11.0: the core ships no presets — a missing registry file is a
+        fresh install, not a defect."""
+        if os.path.exists(mr.PROVIDER_REGISTRY_PATH):
+            os.remove(mr.PROVIDER_REGISTRY_PATH)
+        code, data = self.run_doctor()
+        self.assertEqual(code, 0, self.text(data, "FAIL"))
+        self.assertIn("provider registry", self.names(data, "OK"))
+        self.assertNotIn("provider registry", self.names(data, "FAIL"))
+        self.assertNotIn("provider registry", self.names(data, "WARN"))
+
 
 class TestPoolLearnsAcrossRequests(unittest.TestCase):
     """v1.5.0: the pool must carry what it learned from the last request.
@@ -3975,3 +3986,161 @@ class TestV1104RefreshLog(unittest.TestCase):
         finally:
             for a, v in saved.items():
                 setattr(mr, a, v)
+
+
+class TestV1110PresetsPack(unittest.TestCase):
+    """1.11.0: presets are an optional pack — the core ships none.
+
+    presets/provider-registry.json is fetched by `minimalrouter presets install`
+    (or board key x / POST /api/presets/install) into the local registry.
+    """
+
+    PACK = {"providers": {
+        "alpha": {"label": "Alpha", "base_url": "https://alpha.example/v1",
+                  "models": ["a1"], "authorize_url": "https://alpha/auth",
+                  "token_url": "https://alpha/token"},
+        "beta": {"label": "Beta", "base_url": "https://beta.example/v1",
+                 "models": ["b1"]},
+    }}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = self._tmp.name
+        self._saved = {}
+        for attr in ("MR_HOME", "PROVIDER_REGISTRY_PATH"):
+            self._saved[attr] = getattr(mr, attr)
+        mr.MR_HOME = self.home
+        mr.PROVIDER_REGISTRY_PATH = os.path.join(self.home, "provider-registry.json")
+
+    def tearDown(self):
+        for a, v in self._saved.items():
+            setattr(mr, a, v)
+        self._tmp.cleanup()
+
+    def _write_registry(self, providers):
+        with open(mr.PROVIDER_REGISTRY_PATH, "w") as f:
+            json.dump({"providers": providers}, f)
+
+    def _patch_pack(self, pack=None):
+        data = json.dumps(self.PACK if pack is None else pack).encode()
+        return mock.patch.object(mr, "_repo_or_remote_file",
+                                 return_value=(data, "test-pack"))
+
+    def test_fresh_install_has_no_presets(self):
+        self.assertEqual(mr.read_provider_registry(), {})
+        self.assertEqual(mr.presets_status(), (0, []))
+
+    def test_install_writes_the_pack_and_keeps_own_entries(self):
+        self._write_registry({
+            "mine": {"label": "Mine", "base_url": "https://mine.example/v1",
+                     "models": ["m"]},
+            "alpha": {"label": "Old", "base_url": "https://old.example/v1"},
+        })
+        with self._patch_pack():
+            installed, kept = mr.install_presets()
+        self.assertEqual((installed, kept), (2, 1))
+        reg = mr.read_provider_registry()
+        self.assertEqual(set(reg), {"alpha", "beta", "mine"})
+        self.assertEqual(reg["alpha"]["base_url"], "https://alpha.example/v1")
+        self.assertEqual(reg["alpha"]["authorize_url"], "https://alpha/auth")
+        self.assertEqual(reg["mine"]["base_url"], "https://mine.example/v1")
+
+    def test_install_keeps_a_backup_of_the_old_file(self):
+        self._write_registry({"mine": {"label": "Mine",
+                                       "base_url": "https://mine.example/v1"}})
+        with self._patch_pack():
+            mr.install_presets()
+        baks = [f for f in os.listdir(self.home)
+                if f.startswith("provider-registry.json.bak-")]
+        self.assertTrue(baks, "install must keep a backup of the old registry")
+
+    def test_install_refuses_a_pack_entry_without_base_url(self):
+        self._write_registry({"mine": {"label": "Mine",
+                                       "base_url": "https://mine.example/v1"}})
+        bad = {"providers": {"oops": {"label": "Oops"}}}
+        with self._patch_pack(bad):
+            with self.assertRaises(ValueError):
+                mr.install_presets()
+        self.assertEqual(set(mr.read_provider_registry()), {"mine"},
+                         "a rejected pack must leave the registry untouched")
+
+    def test_install_refuses_an_empty_pack(self):
+        with self._patch_pack({"providers": {}}):
+            with self.assertRaises(ValueError):
+                mr.install_presets()
+        self.assertFalse(os.path.exists(mr.PROVIDER_REGISTRY_PATH))
+
+    def test_remove_empties_the_registry_and_keeps_a_backup(self):
+        self._write_registry({"a": {"label": "A", "base_url": "https://a/v1"}})
+        self.assertEqual(mr.remove_presets(), 1)
+        self.assertEqual(mr.read_provider_registry(), {})
+        self.assertTrue([f for f in os.listdir(self.home)
+                         if f.startswith("provider-registry.json.bak-")])
+        self.assertEqual(mr.remove_presets(), 0)
+
+    def test_status_lists_what_is_installed(self):
+        self._write_registry({"b": {"base_url": "https://b/v1"},
+                              "a": {"base_url": "https://a/v1"}})
+        self.assertEqual(mr.presets_status(), (2, ["a", "b"]))
+
+    def test_install_reads_the_real_pack_from_the_checkout(self):
+        pack = mr.read_presets_pack()
+        self.assertIn("kilocode", pack)
+        installed, _kept = mr.install_presets()
+        self.assertEqual(installed, len(pack))
+        self.assertIn("kilocode", mr.read_provider_registry())
+
+    def test_api_state_counts_presets_and_install_route_installs(self):
+        saved = (mr.ROWS_PATH, mr.OAUTH_PROFILES_PATH, mr.OAUTH_PATH)
+        rows = os.path.join(self.home, "rows.json")
+        with open(rows, "w") as f:
+            json.dump([{"name": "r1", "base": "https://x1/v1",
+                        "model": "gpt-oss-20b", "key": "K"}], f)
+        mr.ROWS_PATH = rows
+        mr.OAUTH_PROFILES_PATH = os.path.join(self.home, "oauth-providers.json")
+        mr.OAUTH_PATH = os.path.join(self.home, "oauth.json")
+        srv = HTTPServer(("127.0.0.1", 0), mr.Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/api/state" % port, timeout=10) as r:
+                st = json.loads(r.read() or b"{}")
+            self.assertEqual(st.get("presets"), 0)
+            with self._patch_pack():
+                req = urllib.request.Request(
+                    "http://127.0.0.1:%d/api/presets/install" % port,
+                    data=b"{}", method="POST",
+                    headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    out = json.loads(r.read() or b"{}")
+            self.assertTrue(out.get("ok"))
+            self.assertEqual(out.get("installed"), 2)
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/api/state" % port, timeout=10) as r:
+                st = json.loads(r.read() or b"{}")
+            self.assertEqual(st.get("presets"), 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            (mr.ROWS_PATH, mr.OAUTH_PROFILES_PATH, mr.OAUTH_PATH) = saved
+
+    def test_cli_presets_status_reports_zero_on_a_fresh_home(self):
+        env = dict(os.environ, HOME=self.home)
+        p = subprocess.run([sys.executable, str(ENGINE), "presets", "status"],
+                           capture_output=True, text=True, timeout=60,
+                           env=env, cwd=self.home)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("0 presets installed", p.stdout)
+
+    def test_cli_presets_install_from_a_checkout(self):
+        env = dict(os.environ, HOME=self.home)
+        p = subprocess.run([sys.executable, str(ENGINE), "presets", "install"],
+                           capture_output=True, text=True, timeout=60,
+                           env=env, cwd=self.home)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("installed", p.stdout)
+        with open(os.path.join(self.home, ".minimalrouter",
+                               "provider-registry.json")) as f:
+            reg = json.load(f)
+        self.assertIn("kilocode", reg["providers"])

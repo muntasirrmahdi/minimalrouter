@@ -45,14 +45,29 @@ returns 502 with the last error — including a snippet of the upstream's own re
 body, so the vendor's reason and suggested fix survive. Every attempt is logged to
 `~/.minimalrouter/minimalrouter.log`.
 
-## The registry
+## The presets pack
 
-`provider-registry.json` maps a tool name to `{label, base_url, models, api_mode?}`
-plus curated flow fields only when the flow breaks convention. It is data, not a
-whitelist: the generic paste-a-base-URL path always stays open. The installer seeds
-it once; learned entries survive upgrades.
+`presets/provider-registry.json` (in the repo) is the optional presets pack: it maps
+a tool name to `{label, base_url, models, api_mode?}` plus curated flow fields only
+when the flow breaks convention. It is data, not a whitelist: the generic
+paste-a-base-URL path always stays open.
 
-Standing rules for growing it (one tool at a time):
+**The core ships no presets.** A fresh install has no `provider-registry.json` at
+all. Install the pack when you want one-word `oauth add`:
+
+```
+minimalrouter presets install     # or the board key x -> POST /api/presets/install
+minimalrouter presets status
+minimalrouter presets remove      # empties the local file; a backup is kept
+```
+
+Install fetches the pack and merges it into `~/.minimalrouter/provider-registry.json`:
+pack entries win for the ids the pack defines, entries you added yourself (ids
+outside the pack) are kept. Re-installing refreshes the pack. `oauth add` also
+remembers a new tool there, so the registry only ever holds the pack plus your own
+additions.
+
+Standing rules for growing the pack (one tool at a time):
 
 1. **Probe keyless first.** POST a completion with the tool's free model and no
    Authorization header. Some gateways serve free models anonymously; accept only a

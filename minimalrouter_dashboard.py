@@ -775,6 +775,7 @@ class HelpScreen(ModalScreen):
             ("r / R", "refresh row OAuth token / refresh ALL"),
             ("f", "re-fetch every catalog (learns context windows)"),
             ("a", "add a row (base URL + key; model empty = fetch every id)"),
+            ("x", "install the presets pack (presets are NOT shipped with the core)"),
             ("y / Y / u", "copy MODEL id / row name / base URL," 
                         "  untruncated (the table clips long ids to fit)"),
             ("d d", "delete marked/cursor row - press twice within 4s"),
@@ -965,6 +966,7 @@ class MissionControl(App):
         self.zone = "table"
         self.del_arm = (None, 0.0)
         self.server_ver = ""
+        self.presets = 0
         self.grouped = prefs.get("grouped", False)
         self.rows_all = []
         self.filter_text = ""
@@ -1146,6 +1148,7 @@ class MissionControl(App):
         self.probe = st.get("probe", self.probe) or self.probe
         self.proc = st.get("proc")
         self.server_ver = st.get("version", "")
+        self.presets = int(st.get("presets", 0) or 0)
         # the mast carries live/probing/offline + version: with motion OFF the
         # anim timer is paused, so poll() itself must refresh it (found by the
         # v1.2.0 headless drill: frozen pre-boot render when motion persisted off)
@@ -1483,7 +1486,8 @@ class MissionControl(App):
         r = self.rows[self.sel] if self.rows else None
         s = Text()
         if not r:
-            s.append("  (no rows)", style=p["dim"])
+            s.append("  (no rows — press a to add one; x installs the presets pack)",
+                     style=p["dim"])
             self._set("#selid", s)
             for g in ("tps", "cw"):
                 self._set(f"#g{g}", Text(" " * 5 + "\n" * 2, style=p["dim"]))
@@ -1776,6 +1780,9 @@ class MissionControl(App):
         elif k == "a":
             event.stop()
             self.app.push_screen(AddScreen(self.api, self._add_done))
+        elif k == "x":
+            event.stop()
+            self._install_presets()
         elif k == "p":
             event.stop()
             self.theme_ix = (self.theme_ix + 1) % len(THEMES)
@@ -1975,6 +1982,24 @@ class MissionControl(App):
             ok_n = sum(1 for x in results if x.get("ok"))
             self.toast = (f"refreshed {ok_n}/{len(results)} profiles"
                           if results else "no OAuth profiles to refresh")
+            self.call_from_thread(self.poll)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _install_presets(self):
+        """x — fetch the presets pack (not shipped with the core) and install it."""
+        self.toast = "installing the presets pack …"
+        self.update_events()
+
+        def run():
+            res = self.api("POST", "/api/presets/install", {}, timeout=60)
+            if res.get("ok"):
+                kept = int(res.get("kept", 0) or 0)
+                self.toast = ("installed %d presets%s"
+                              % (int(res.get("installed", 0) or 0),
+                                 " (%d own entries kept)" % kept if kept else ""))
+            else:
+                self.toast = ("presets install failed: %s"
+                              % str(res.get("error", ""))[:60])
             self.call_from_thread(self.poll)
         threading.Thread(target=run, daemon=True).start()
 

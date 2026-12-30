@@ -46,8 +46,8 @@ Fetch "minimalrouter_dashboard.py"
 Fetch "rows.example.json"
 Fetch "oauth-providers.example.json"
 Fetch "bridges/zcode-identity.json"
-$registry = Join-Path $Dest "provider-registry.json"
-if (-not (Test-Path $registry)) { Fetch "provider-registry.json" }
+# Presets are NOT installed by the core: the optional pack is one command away
+# (minimalrouter presets install). No provider-registry.json is seeded.
 
 $rows = Join-Path $Dest "rows.json"
 if (-not (Test-Path $rows)) {
