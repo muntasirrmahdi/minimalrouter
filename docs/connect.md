@@ -134,9 +134,9 @@ Notes that cost real debugging time:
 ```
 
 The model reference is `minimalrouter/<model-id>`. The key is `providers`
-(plural) in the current OpenCode docs; older builds used `provider`. OpenCode
+(plural) per OpenCode's provider documentation read on 31 Dec 2026. OpenCode
 was not installed on the machine this page was written on — the block follows
-OpenCode's own provider documentation, it was not run here.
+that documentation, it was not run here.
 
 ## Codex CLI — one wall to know about
 
