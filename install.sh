@@ -110,6 +110,16 @@ else
 fi
 chmod +x "$BIN/minimalrouter"
 
+# ---- short command names ---------------------------------------------------
+# `mr` and `mrtr` run the same launcher: keystrokes are the point. Symlinks to
+# the launcher, so a later repin (doctor --fix) carries all three names. A name
+# already held by a foreign file is left alone, never clobbered.
+for short in mr mrtr; do
+    if [ ! -e "$BIN/$short" ] && [ ! -L "$BIN/$short" ]; then
+        ln -s minimalrouter "$BIN/$short" 2>/dev/null || true
+    fi
+done
+
 # ---- optional systemd user unit -------------------------------------------
 # A user unit fires at login, not at boot; that is the honest target for a
 # personal localhost router. The installer writes and reloads the unit but
@@ -147,7 +157,7 @@ say ""
 say "MinimalRouter installed"
 say "  program : $DEST/minimalrouter.py"
 say "  rows    : $DEST/rows.json"
-say "  command : $BIN/minimalrouter"
+say "  command : $BIN/minimalrouter  (shortcuts: mr, mrtr)"
 say ""
 case ":$PATH:" in
     *":$BIN:"*) ;;

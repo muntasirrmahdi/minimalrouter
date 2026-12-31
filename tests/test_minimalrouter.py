@@ -1720,9 +1720,9 @@ class TestDoctor(unittest.TestCase):
                 if meta.get("fixable")}
         self.assertEqual(auto, {
             "dashboard-module", "launcher-pin", "launcher-exec",
-            "zcode-bridge", "registry-fields", "pidfile", "perms",
+            "shortcut", "zcode-bridge", "registry-fields", "pidfile", "perms",
         })
-        self.assertEqual(len(mr.DOCTOR_CATALOGUE), 24)
+        self.assertEqual(len(mr.DOCTOR_CATALOGUE), 26)
 
     def test_json_shape_carries_the_fixable_flag(self):
         code, data = self.run_doctor()
@@ -1965,6 +1965,60 @@ class TestDoctor(unittest.TestCase):
         self.assertIn("provider registry", self.names(data, "OK"))
         self.assertNotIn("provider registry", self.names(data, "FAIL"))
         self.assertNotIn("provider registry", self.names(data, "WARN"))
+
+    # ---------------- v1.12.0: endpoint line + short command names ----------------
+    def test_doctor_names_the_client_endpoint(self):
+        """The one line every client question resolves to."""
+        code, data = self.run_doctor()
+        ok = {c["name"]: c["detail"] for c in self.findings(data, "OK")}
+        self.assertIn("endpoint", ok,
+                      "doctor must say where to point a client: %s" % ok)
+        self.assertIn("http://127.0.0.1:%d/v1" % mr.PORT, ok["endpoint"])
+        self.assertIn("OpenAI-compatible", ok["endpoint"])
+
+    def _launcher(self):
+        binp = mr._launcher_path()
+        os.makedirs(os.path.dirname(binp), exist_ok=True)
+        with open(binp, "w", encoding="utf-8") as f:
+            f.write('#!/bin/sh\nexec python3 "%s/minimalrouter.py" "$@"\n'
+                    % mr.MR_HOME)
+        os.chmod(binp, 0o755)
+        return binp
+
+    def test_shortcut_ok_when_not_installed(self):
+        code, data = self.run_doctor()
+        ok = {c["name"]: c["detail"] for c in self.findings(data, "OK")}
+        self.assertIn("shortcut", ok)
+        self.assertIn("not installed", ok["shortcut"])
+
+    def test_missing_shortcuts_warn_and_fix_creates_the_names(self):
+        self._launcher()
+        code, data = self.run_doctor()
+        self.assertIn("shortcut", self.names(data, "WARN"))
+        self.assertIn("missing", self.text(data, "WARN"))
+        for p in mr._shortcut_paths():
+            self.assertFalse(os.path.lexists(p), p)
+        code2, data2 = self.run_doctor(fix=True)
+        for p in mr._shortcut_paths():
+            self.assertTrue(mr._shortcut_ok(p),
+                            "doctor --fix must create %s" % p)
+        code3, data3 = self.run_doctor()
+        self.assertNotIn("shortcut", self.names(data3, "WARN"))
+        self.assertIn("mr \u00b7 mrtr", self.text(data3, "OK"))
+
+    def test_a_foreign_name_is_never_clobbered(self):
+        self._launcher()
+        foreign = mr._shortcut_paths()[0]      # mr
+        with open(foreign, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho some other tool\n")
+        code, data = self.run_doctor()
+        self.assertIn("held by another file", self.text(data, "WARN"))
+        code2, data2 = self.run_doctor(fix=True)
+        with open(foreign, encoding="utf-8") as f:
+            self.assertIn("some other tool", f.read(),
+                          "doctor --fix must never overwrite a foreign file")
+        self.assertTrue(mr._shortcut_ok(mr._shortcut_paths()[1]),
+                        "the free name is still created")
 
 
 class TestPoolLearnsAcrossRequests(unittest.TestCase):
@@ -4144,3 +4198,199 @@ class TestV1110PresetsPack(unittest.TestCase):
                                "provider-registry.json")) as f:
             reg = json.load(f)
         self.assertIn("kilocode", reg["providers"])
+
+
+class TestV1120AddCli(unittest.TestCase):
+    """1.12.0: `minimalrouter add <base-url>` — the board's a-key gate from the
+    terminal, no server running, one shared code path (add_rows_from_base)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = self._tmp.name
+        self._saved = {}
+        for attr in ("ROWS_PATH", "OAUTH_PROFILES_PATH", "OAUTH_PATH", "HOME",
+                     "ENV"):
+            self._saved[attr] = getattr(mr, attr)
+        rows = os.path.join(self.home, "rows.json")
+        with open(rows, "w") as f:
+            json.dump([], f)
+        mr.ROWS_PATH = rows
+        mr.OAUTH_PROFILES_PATH = os.path.join(self.home, "none.json")
+        mr.OAUTH_PATH = os.path.join(self.home, "none2.json")
+        mr.HOME = self.home
+        self._saved_state = dict(mr.ROW_STATE)
+        mr.ROW_STATE.clear()
+
+    def tearDown(self):
+        for attr, val in self._saved.items():
+            setattr(mr, attr, val)
+        mr.ROW_STATE.clear()
+        mr.ROW_STATE.update(self._saved_state)
+        self._tmp.cleanup()
+
+    def _rows(self):
+        with open(mr.ROWS_PATH) as f:
+            return json.load(f)
+
+    def _run(self, argv):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = mr.cmd_add(argv)
+        return rc, buf.getvalue()
+
+    def test_no_base_prints_usage_and_exits_2(self):
+        rc, out = self._run([])
+        self.assertEqual(rc, 2)
+        self.assertIn("Usage: minimalrouter add <base-url>", out)
+        rc, out = self._run(["-h"])
+        self.assertEqual(rc, 0)
+        self.assertIn("--key-env", out)
+
+    def test_unknown_option_is_a_usage_error(self):
+        rc, out = self._run(["https://x/v1", "--nope", "1"])
+        self.assertEqual(rc, 2)
+        self.assertIn("unknown option", out)
+
+    def test_add_uses_the_same_test_before_save_gate(self):
+        """One candidate must pass a real completion; the verified id leads and
+        every fetched id is saved behind it."""
+        of, op = mr.fetch_models, mr.probe_auto
+        mr.fetch_models = lambda base, key: ["m-a", "m-b", "m-c"]
+
+        def fake_probe(base, key, model, row=None):
+            if model == "m-a":
+                return (False, 5.0,
+                        "HTTPError: HTTP Error 401: Unauthorized",
+                        "", 0, {}), dict(row or {})
+            return (True, 9.0, "", "OK", 3, {}), dict(
+                row or {}, api_mode="responses")
+
+        mr.probe_auto = fake_probe
+        try:
+            rc, out = self._run(["https://x/v1", "--key", "K"])
+        finally:
+            mr.fetch_models, mr.probe_auto = of, op
+        self.assertEqual(rc, 0, out)
+        self.assertIn("verified m-b", out)
+        self.assertIn("api_mode responses", out)
+        disk = self._rows()
+        self.assertEqual([r["model"] for r in disk], ["m-b", "m-a", "m-c"])
+        self.assertTrue(all(r.get("api_mode") == "responses" for r in disk))
+
+    def test_a_failing_probe_writes_nothing(self):
+        of, op = mr.fetch_models, mr.probe_auto
+        mr.fetch_models = lambda base, key: ["m-a"]
+        mr.probe_auto = lambda base, key, model, row=None: (
+            (False, 5.0, "HTTPError: HTTP Error 401: Unauthorized",
+             "", 0, {}), dict(row or {}))
+        try:
+            rc, out = self._run(["https://x/v1", "--key", "K"])
+        finally:
+            mr.fetch_models, mr.probe_auto = of, op
+        self.assertEqual(rc, 1, out)
+        self.assertIn("add failed: test failed", out)
+        self.assertEqual(self._rows(), [],
+                         "test-before-save: a failing add never lands")
+
+    def test_key_env_stores_the_name_never_the_secret(self):
+        of, op, old_env = mr.fetch_models, mr.probe_auto, mr.ENV
+        mr.ENV = {"MR_TEST_KEY": "sk-test-only"}
+        mr.fetch_models = lambda base, key: ["m-x"]
+        seen = {}
+
+        def fake_probe(base, key, model, row=None):
+            seen["key"] = key
+            return (True, 9.0, "", "OK", 3, {}), dict(row or {})
+
+        mr.probe_auto = fake_probe
+        try:
+            rc, out = self._run(["https://x/v1", "--key-env", "MR_TEST_KEY"])
+        finally:
+            mr.fetch_models, mr.probe_auto, mr.ENV = of, op, old_env
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(seen["key"], "sk-test-only",
+                         "the probe must use the resolved value")
+        disk = self._rows()
+        self.assertEqual(disk[0].get("key_env"), "MR_TEST_KEY")
+        self.assertNotIn("key", disk[0],
+                         "the secret itself never enters rows.json")
+
+    def test_key_env_absent_is_a_clean_refusal(self):
+        old_env = mr.ENV
+        mr.ENV = {}
+        try:
+            rc, out = self._run(["https://x/v1", "--key-env", "MR_NOWHERE"])
+        finally:
+            mr.ENV = old_env
+        self.assertEqual(rc, 1, out)
+        self.assertIn("MR_NOWHERE is not set in", out)
+        self.assertEqual(self._rows(), [])
+
+    def test_key_and_key_env_together_is_a_usage_error(self):
+        rc, out = self._run(["https://x/v1", "--key", "K",
+                             "--key-env", "V"])
+        self.assertEqual(rc, 2)
+        self.assertIn("not both", out)
+
+    def test_named_model_saves_exactly_that_row(self):
+        of, op = mr.fetch_models, mr.probe_auto
+        mr.fetch_models = lambda base, key: ["m-a", "m-b"]
+        mr.probe_auto = lambda base, key, model, row=None: (
+            (True, 9.0, "", "OK", 3, {}), dict(row or {}))
+        try:
+            rc, out = self._run(["https://x/v1", "--key", "K",
+                                 "--model", "m-b", "--name", "one"])
+        finally:
+            mr.fetch_models, mr.probe_auto = of, op
+        self.assertEqual(rc, 0, out)
+        disk = self._rows()
+        self.assertEqual(len(disk), 1)
+        self.assertEqual(disk[0]["name"], "one")
+        self.assertEqual(disk[0]["model"], "m-b")
+
+    def test_cli_add_end_to_end_against_a_real_upstream(self):
+        """The real command against a loopback upstream: fetch -> probe -> save."""
+        class Up(BaseHTTPRequestHandler):
+            def _send(self, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self._send({"data": [{"id": "m-a"}, {"id": "m-b"}]})
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(ln)
+                self._send({"choices": [{"message": {
+                    "role": "assistant", "content": "OK"}}],
+                    "usage": {"completion_tokens": 1}})
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Up)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            env = dict(os.environ, HOME=self.home)
+            p = subprocess.run(
+                [sys.executable, str(ENGINE), "add",
+                 "http://127.0.0.1:%d/v1" % port, "--key", "K"],
+                capture_output=True, text=True, timeout=120, env=env,
+                cwd=self.home)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertIn("verified m-a", p.stdout)
+        rows_path = os.path.join(self.home, ".minimalrouter", "rows.json")
+        with open(rows_path) as f:
+            disk = json.load(f)
+        self.assertEqual([r["model"] for r in disk], ["m-a", "m-b"])
+        self.assertIn(".minimalrouter/rows.json", p.stdout)

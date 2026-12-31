@@ -80,11 +80,20 @@ if ($DashPy) {
 }
 Set-Content -Encoding ASCII -Path $launcher -Value $line
 
+# Short command names: mr.cmd / mrtr.cmd carry the same launcher text. A name
+# already held by a foreign file is left alone, never clobbered.
+foreach ($short in @("mr", "mrtr")) {
+    $sp = Join-Path $Bin "$short.cmd"
+    if (-not (Test-Path $sp)) {
+        Set-Content -Encoding ASCII -Path $sp -Value $line
+    }
+}
+
 Say ""
 Say "MinimalRouter installed"
 Say "  program : $Dest\minimalrouter.py"
 Say "  rows    : $rows"
-Say "  command : $launcher"
+Say "  command : $launcher (shortcuts: mr.cmd, mrtr.cmd)"
 Say ""
 Say "next steps"
 Say "  1. set the keys your rows name, for example: `$env:GROQ_API_KEY='...'"

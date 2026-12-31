@@ -69,7 +69,12 @@ jobs:
           "$FAKE_HOME/.minimalrouter/.venv/bin/python3" -c "import textual; from textual.app import App; print('venv textual OK')"
           # the launcher must be pinned to the venv python (beautiful board out of the box)
           grep -q "$FAKE_HOME/.minimalrouter/.venv/bin/python3" "$FAKE_HOME/.local/bin/minimalrouter"
-          echo "default install bundles Textual + pins the launcher: OK"
+          # the short command names exist and run the same program (1.12.0)
+          test -L "$FAKE_HOME/.local/bin/mr"
+          test -L "$FAKE_HOME/.local/bin/mrtr"
+          HOME="$FAKE_HOME" "$FAKE_HOME/.local/bin/mr" -v
+          HOME="$FAKE_HOME" "$FAKE_HOME/.local/bin/mrtr" -v
+          echo "default install bundles Textual + pins the launcher + links mr/mrtr: OK"
           HOME="$FAKE_HOME" python3 -c "
           import json, os
           p = os.path.expanduser('~/.minimalrouter/rows.json')
@@ -139,6 +144,9 @@ jobs:
           powershell -ExecutionPolicy Bypass -File .\install.ps1
           & "$root\.local\bin\minimalrouter.cmd" -v
           if ($LASTEXITCODE -ne 0) { throw "launcher exited $LASTEXITCODE" }
+          if (-not (Test-Path (Join-Path $root ".local\bin\mr.cmd"))) { throw "mr.cmd shortcut missing" }
+          & "$root\.local\bin\mr.cmd" -v
+          if ($LASTEXITCODE -ne 0) { throw "mr shortcut exited $LASTEXITCODE" }
           $bridge = Join-Path $root ".minimalrouter\bridges\zcode-identity.json"
           if (-not (Test-Path $bridge)) { throw "bridge asset missing" }
           $ident = Get-Content $bridge -Raw | ConvertFrom-Json

@@ -44,6 +44,7 @@ After installation:
 
 ```sh
 minimalrouter        # server + terminal dashboard, one process
+mr                   # same program (also `mrtr`) — the installer links both short names
 ```
 
 ### Windows
@@ -113,9 +114,9 @@ auth, or OAuth to borrow a token.
 
 | Class | How it authenticates | Where it lives | How to add |
 |---|---|---|---|
-| **API** | a key or `key_env` | `rows.json` | dashboard `a`, or `POST /api/add` |
+| **API** | a key or `key_env` | `rows.json` | dashboard `a`, `minimalrouter add`, or `POST /api/add` |
 | **OAuth** | device-flow token | profile + `oauth.json` | `oauth add` then `oauth <id>` |
-| **Keyless** | nothing (no Authorization header) | `rows.json` with empty key | `POST /api/add` without a key |
+| **Keyless** | nothing (no Authorization header) | `rows.json` with empty key | `minimalrouter add` / `POST /api/add` without a key |
 
 `GET /health` returns a `classes` count, `GET /api/state` returns `class` per row, the
 dashboard shows a CLASS column, and `oauth list` prints each profile's class. Keyless
@@ -147,27 +148,33 @@ print(client.chat.completions.create(
 
 Most coding agents accept a custom OpenAI endpoint: base URL
 `http://127.0.0.1:8790/v1`, any string as the API key, a model id from `/v1/models`.
-Hermes Agent custom provider:
+Hermes Agent provider block (the `providers:` section — the older
+`custom_providers:` list is still read, but new configs should use this shape):
 
 ```yaml
-custom_providers:
-  - name: minimalrouter
+providers:
+  minimalrouter:
+    name: MinimalRouter
     base_url: "http://127.0.0.1:8790/v1"
-    api_key: "unused"
-    api_mode: "chat_completions"
     model: "kilo-auto/free"
+    discover_models: true
 ```
 
 Claude Code speaks the Anthropic `/v1/messages` format. MinimalRouter serves a shim
 at `POST /v1/messages`: request/response and SSE translation, including
 `tool_use`/`tool_result` blocks, routed through the same row chain.
 
+Per-client copy-paste blocks — Hermes, Claude Code, OpenCode, the Codex CLI wire
+note, and the runs that verified them — live in
+[docs/connect.md](docs/connect.md).
+
 ## CLI quick reference
 
 | Command | Purpose |
 |---|---|
-| `minimalrouter` | dashboard + server in one process |
+| `minimalrouter` | dashboard + server in one process (the installer also links `mr` and `mrtr` to it) |
 | `minimalrouter serve` | headless server |
+| `minimalrouter add <base-url>` | add a row from the terminal: fetch `/v1/models` when no model id is given, probe one candidate, save only after a real completion — the same gate as board key `a` (`--key`, `--key-env`, `--model`, `--name`, `--api-mode`, `--user-agent`) |
 | `minimalrouter stop` | stop by verified PID (never a pattern match); clears a stale pid file only after the PID is proven dead |
 | `minimalrouter refresh [id]` | force OAuth refresh now; providers with no refresh token say so plainly |
 | `minimalrouter oauth add` | create a profile (registry name or a base URL once) |
@@ -240,7 +247,7 @@ API key from your own machine. Provider logins are separate (OAuth profiles).
 | POST | `/api/test` | `{base, key, model}` probe, does not save |
 | POST | `/api/fetch_models` | `{base, key}` returns the provider's model ids |
 | POST | `/api/presets/install` | fetch the presets pack and merge it into the local registry; returns `{ok, installed, kept}` — the board key `x` calls this |
-| POST | `/api/add` | `{base, key, model?, name?, api_mode?, user_agent?}` tests, then saves. No model = fetch `/v1/models` and add the set (capped at 25 ids); one candidate must pass a real completion first |
+| POST | `/api/add` | `{base, key?, key_env?, model?, name?, api_mode?, user_agent?}` tests, then saves — the same gate `minimalrouter add` calls. No model = fetch `/v1/models` and add the set (capped at 25 ids); one candidate must pass a real completion first. `key_env` stores the variable NAME and the value resolves at runtime |
 | POST | `/api/remove` | `{name}` |
 | POST | `/api/disable` | `{name, disabled?}` park/restore a row — routing skips parked rows |
 | POST | `/api/refetch` | re-read every enabled base's `/v1/models` (learns context windows) |
@@ -256,6 +263,7 @@ the vendor's actual reason (and its suggested fix) survives the router boundary.
 | Document | What's covered |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | Engine map, request lifecycle, class system, translators, OAuth layer, lifecycle commands |
+| [docs/connect.md](docs/connect.md) | Point your coding agent at the pool: copy-paste blocks per client, the Codex wire note, and the verified runs |
 | [docs/providers.md](docs/providers.md) | Rows, fallback, registry, device-flow profiles, per-provider status and the traps that actually bite |
 | [docs/development.md](docs/development.md) | Live-vs-repo workflow, offline tests, the live verification battery, release checklist |
 | [docs/systemd.md](docs/systemd.md) | Optional systemd user unit (`install.sh --systemd`) |

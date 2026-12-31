@@ -15,6 +15,8 @@ from a label):
 Usage:
   minimalrouter              server + terminal dashboard
   minimalrouter serve        server only (for tmux / systemd)
+  minimalrouter add <url>    add a row from the terminal: fetch, probe, save
+                             (same gate as the board's a key; no server needed)
   minimalrouter oauth add    add a provider: paste its base URL, endpoints are found interactively
   minimalrouter oauth list   profiles and their connection state
   minimalrouter oauth <id>   device-code sign-in for that profile
@@ -85,7 +87,7 @@ except ImportError:  # platform without curses -> main() degrades to serve
 # CHANGELOG and the git tag all derive from this one line. MAJOR.MINOR.PATCH per
 # semver.org: MAJOR on a breaking client contract, MINOR on backward-compatible
 # features, PATCH on fixes.
-__version__ = "1.11.0"
+__version__ = "1.12.0"
 
 HOME = os.path.expanduser("~")
 MR_HOME = os.path.join(HOME, ".minimalrouter")
@@ -2049,6 +2051,104 @@ def _anthropic_sse(handler, anth):
     handler._chunk(b"")
 
 
+def add_rows_from_base(base, key="", model="", name="", api_mode="",
+                       user_agent="", key_env=""):
+    """The add gate: fetch -> probe (test-before-save) -> detect -> save.
+
+    SHARED by POST /api/add and `minimalrouter add`, so the board and the
+    terminal cannot drift apart. One candidate must pass a REAL completion
+    before anything is written; the verified id leads, and with no explicit
+    row name the rest of the fetched set is saved too so every advertised id
+    becomes routable.
+
+    A key_env row keeps the VARIABLE NAME; its value resolves from
+    ~/.hermes/.env at runtime, so the secret itself never enters rows.json.
+
+    Returns the same payload the HTTP route replies with (plus ms/tokens for
+    the CLI). Raises ValueError carrying the plain-language refusal reason;
+    the handler maps that to 400, the CLI prints it and exits 1.
+    """
+    base = (base or "").strip()
+    key = (key or "").strip()
+    model = (model or "").strip()
+    name = (name or "").strip()
+    api_mode = (api_mode or "").strip()
+    user_agent = (user_agent or "").strip()
+    key_env = (key_env or "").strip()
+    if not base:
+        raise ValueError("base required")
+    if api_mode and api_mode not in ("chat_completions", "responses"):
+        raise ValueError("api_mode must be chat_completions or responses")
+    # Row-template fields the caller can set; class is still DERIVED from the
+    # row shape (key present or not), so `class` cannot be claimed.
+    if key_env:
+        key = key or ENV.get(key_env, "")
+        if not key:
+            raise ValueError("key_env %s is not set in %s"
+                             % (key_env, ENV_PATH))
+        tpl = {"base": base, "key_env": key_env}
+    else:
+        tpl = {"base": base, "key": key}
+    if api_mode:
+        tpl["api_mode"] = api_mode
+    if user_agent:
+        tpl["user_agent"] = user_agent
+    # A model id is OPTIONAL: with none given, the base's own /v1/models
+    # is the candidate set, so base URL + key alone can fill the pool.
+    if model:
+        candidates = [model]
+    else:
+        try:
+            candidates = fetch_models(base, key)
+        except Exception as e:
+            raise ValueError("model fetch failed: %s: %s"
+                             % (type(e).__name__, e))
+        if not candidates:
+            raise ValueError("no models returned by /v1/models; pass a model id")
+    total = len(candidates)
+    candidates = candidates[:1] if name else candidates[:AUTO_ADD_CAP]
+    verified, used, err = "", tpl, "no candidate tested"
+    ok = ms = tokens = quota = None
+    for m in candidates[:5]:
+        (ok, ms, err, content, tokens, quota), used = probe_auto(
+            base, key, m, tpl)
+        if ok:
+            verified = m
+            break
+    if not verified:
+        raise ValueError("test failed: %s" % err)
+    to_save = [verified] if name else (
+        [verified] + [m for m in candidates if m != verified])
+    added = []
+    with ROW_LOCK:
+        rows = read_rows()  # file rows only: never persist OAuth rows
+        for m in to_save:
+            new_row = dict(used, model=m)
+            rname = name
+            if not rname:
+                host = base.split("//")[-1].split("/")[0][:24]
+                slug = "".join(c if c.isalnum() else "-"
+                               for c in m)[:40].strip("-")
+                rname, i = "%s-%s" % (host, slug), 2
+            while any(r["name"] == rname for r in rows):
+                rname, i = "%s-%d" % (rname, i), i + 1
+            new_row["name"] = rname
+            rows.append(new_row)
+            added.append(rname)
+        write_rows(rows)
+        saved_class = row_class(dict(used, model=to_save[-1]))
+    record_state(added[0], "ok", ms, tokens=tokens, quota=quota)
+    log("ADD %s (%s / %s / %s) %s ok %.0fms%s" % (
+        added[0], base, to_save[0],
+        used.get("api_mode", "chat_completions"), saved_class, ms,
+        "" if len(added) == 1 else " +%d more" % (len(added) - 1)))
+    return {"ok": True, "name": added[0], "added": added,
+            "verified": to_save[0],
+            "advertised": total, "saved": len(added),
+            "api_mode": used.get("api_mode", "chat_completions"),
+            "ms": ms, "tokens": tokens}
+
+
 class _HttpError(Exception):
     """An expected client error: answered with its status and a JSON error body."""
 
@@ -2350,80 +2450,14 @@ class Handler(BaseHTTPRequestHandler):
             name = _str_field(body, "name").strip()
             api_mode = _str_field(body, "api_mode").strip()
             user_agent = _str_field(body, "user_agent").strip()
-            if not base:
-                return self._send(400, {"error": "base required"})
-            if api_mode and api_mode not in ("chat_completions", "responses"):
-                return self._send(400, {
-                    "error": "api_mode must be chat_completions or responses"})
-            # Row-template fields the caller can set; class is still DERIVED from
-            # the row shape (key present or not), so `class` cannot be claimed.
-            tpl = {"base": base, "key": key}
-            if api_mode:
-                tpl["api_mode"] = api_mode
-            if user_agent:
-                tpl["user_agent"] = user_agent
-            # A model id is OPTIONAL: with none given, the base's own /v1/models
-            # is the candidate set, so base URL + key alone can fill the pool.
-            # One candidate must pass a REAL completion before anything is
-            # written (the test-before-save gate); the rest of the fetched ids
-            # then ride in unprobed and the background probe loop reports each
-            # one's truth on its next pass.
-            if model:
-                candidates = [model]
-            else:
-                try:
-                    candidates = fetch_models(base, key)
-                except Exception as e:
-                    return self._send(400, {"error": "model fetch failed: "
-                                            "%s: %s" % (type(e).__name__, e)})
-                if not candidates:
-                    return self._send(400, {
-                        "error": "no models returned by /v1/models; pass a model id"})
-            total = len(candidates)
-            candidates = candidates[:1] if name else candidates[:AUTO_ADD_CAP]
-            verified, used, err = "", tpl, "no candidate tested"
-            ok = ms = tokens = quota = None
-            for m in candidates[:5]:
-                (ok, ms, err, content, tokens, quota), used = probe_auto(
-                    base, key, m, tpl)
-                if ok:
-                    verified = m
-                    break
-            if not verified:
-                return self._send(400, {"ok": False,
-                                        "error": "test failed: %s" % err})
-            # The verified id leads; with no explicit row name the rest of the
-            # fetched set is saved too, so every advertised id is routable.
-            to_save = [verified] if name else (
-                [verified] + [m for m in candidates if m != verified])
-            added = []
-            with ROW_LOCK:
-                rows = read_rows()  # file rows only: never persist OAuth rows
-                for m in to_save:
-                    new_row = dict(used, model=m)
-                    rname = name
-                    if not rname:
-                        host = base.split("//")[-1].split("/")[0][:24]
-                        slug = "".join(c if c.isalnum() else "-"
-                                       for c in m)[:40].strip("-")
-                        rname, i = "%s-%s" % (host, slug), 2
-                    while any(r["name"] == rname for r in rows):
-                        rname, i = "%s-%d" % (rname, i), i + 1
-                    new_row["name"] = rname
-                    rows.append(new_row)
-                    added.append(rname)
-                write_rows(rows)
-                saved_class = row_class(dict(used, model=to_save[-1]))
-            record_state(added[0], "ok", ms, tokens=tokens, quota=quota)
-            log("ADD %s (%s / %s / %s) %s ok %.0fms%s" % (
-                added[0], base, to_save[0],
-                used.get("api_mode", "chat_completions"), saved_class, ms,
-                "" if len(added) == 1 else " +%d more" % (len(added) - 1)))
-            return self._send(200, {
-                "ok": True, "name": added[0], "added": added,
-                "verified": to_save[0],
-                "advertised": total, "saved": len(added),
-                "api_mode": used.get("api_mode", "chat_completions")})
+            key_env = _str_field(body, "key_env").strip()
+            # ONE gate: the terminal verb `minimalrouter add` calls the same
+            # function, so the two surfaces cannot drift.
+            try:
+                return self._send(200, add_rows_from_base(
+                    base, key, model, name, api_mode, user_agent, key_env))
+            except ValueError as e:
+                return self._send(400, {"ok": False, "error": str(e)})
 
         if p == "/api/remove":
             name = _str_field(body, "name")
@@ -3481,6 +3515,7 @@ def usage():
 Usage:
   minimalrouter              terminal dashboard + server (one process)
   minimalrouter serve        server only (tmux / systemd / background)
+  minimalrouter add <base-url>  add a row from the terminal (same test-before-save gate)
   minimalrouter oauth add    create an OAuth provider profile
   minimalrouter oauth list   profiles with class + connection state
   minimalrouter oauth <id>   sign in to that provider (device code)
@@ -3498,6 +3533,7 @@ Usage:
   minimalrouter update --check   report only; --force reinstalls same version
   minimalrouter -h|--help    show this help
   minimalrouter -v           show version
+  mr / mrtr                  the same program — short names the installer links
 
 Endpoint: http://127.0.0.1:%d/v1     (env MINIMALROUTER_PORT overrides the port)
 Env:   MINIMALROUTER_PROBE_INTERVAL=seconds (default 600; 0 = boot probe only)
@@ -3552,12 +3588,14 @@ Curses fallback keys:
   d        delete row     r  refresh          x  install presets
   q        quit (stops the server)            Esc  cancel a prompt
 
-Add a row: run `minimalrouter`, press a, paste base URL + API key. Leave the
-model empty and the base's own /v1/models is fetched and added (up to 25 ids);
-a model id limits the add to that one. Nothing is saved unless one candidate
-passes a real completion. A gateway that serves only /v1/responses is detected
-and saved with api_mode=responses; a client-gated one needs its accepted
-User-Agent in the optional UA field.
+Add a row: `minimalrouter add <base-url>` from the terminal (options: --key,
+--key-env VAR, --model, --name, --api-mode, --user-agent), or run
+`minimalrouter`, press a, and paste base URL + API key. Leave the model empty
+and the base's own /v1/models is fetched and added (up to 25 ids); a model id
+limits the add to that one. Nothing is saved unless one candidate passes a real
+completion. A gateway that serves only /v1/responses is detected and saved with
+api_mode=responses; a client-gated one needs its accepted User-Agent in the
+optional UA field.
 
 Add an OAuth provider: `minimalrouter oauth add`, then `minimalrouter oauth <id>`.
 
@@ -3717,6 +3755,8 @@ DOCTOR_CATALOGUE = {
     "themes":          {"category": "E", "fixable": False, "repair": None},
     "server-version":  {"category": "E", "fixable": False, "repair": None},
     "models-endpoint": {"category": "E", "fixable": False, "repair": None},
+    "endpoint":        {"category": "E", "fixable": False, "repair": None},
+    "shortcut":        {"category": "A", "fixable": True,  "repair": "make-shortcuts"},
     "port":            {"category": "E", "fixable": False, "repair": None},
     "pidfile":         {"category": "A", "fixable": True,  "repair": "remove-pidfile"},
     "log":             {"category": "D", "fixable": False, "repair": None},
@@ -3744,6 +3784,8 @@ DOCTOR_NAME_TO_ID = {
     "themes": "themes",
     "server": "server-version",
     "/v1/models": "models-endpoint",
+    "endpoint": "endpoint",
+    "shortcut": "shortcut",
     "pidfile": "pidfile",
     "log": "log",
 }
@@ -3912,6 +3954,62 @@ def _launcher_venv_python():
     if IS_WINDOWS:
         return os.path.join(MR_HOME, ".venv", "Scripts", "python.exe")
     return os.path.join(MR_HOME, ".venv", "bin", "python3")
+
+
+SHORTCUT_NAMES = ("mr", "mrtr")
+
+
+def _shortcut_paths():
+    """The short command names that live beside the launcher (`mr`, `mrtr`)."""
+    ext = ".cmd" if IS_WINDOWS else ""
+    d = os.path.join(HOME, ".local", "bin")
+    return [os.path.join(d, n + ext) for n in SHORTCUT_NAMES]
+
+
+def _shortcut_ok(path):
+    """True when the path is OUR shortcut: a link to the launcher (POSIX), or
+    a copy carrying the launcher's own bytes (.cmd on Windows)."""
+    binp = _launcher_path()
+    if not os.path.lexists(path) or not os.path.exists(binp):
+        return False
+    if os.path.islink(path):
+        try:
+            return os.path.realpath(path) == os.path.realpath(binp)
+        except OSError:
+            return False
+    try:
+        with open(path, "rb") as f, open(binp, "rb") as g:
+            return f.read() == g.read()
+    except OSError:
+        return False
+
+
+def _make_shortcuts():
+    """Create the short command names beside the launcher (safe, reversible).
+
+    POSIX: a symlink to the SAME launcher file, so one repin of the launcher
+    covers all three names. Windows: a copy of the .cmd text (no portable
+    symlink). A name already held by a FOREIGN file is left alone, never
+    clobbered. Returns (made, foreign) lists of names.
+    """
+    binp = _launcher_path()
+    if not os.path.exists(binp):
+        raise ValueError("no launcher at %s — run install.sh first" % binp)
+    made, foreign = [], []
+    for name, path in zip(SHORTCUT_NAMES, _shortcut_paths()):
+        if _shortcut_ok(path):
+            continue
+        if os.path.lexists(path):
+            foreign.append(name)
+            continue
+        if IS_WINDOWS:
+            with open(binp, "rb") as f:
+                data = f.read()
+            _atomic_write(path, data, 0o644)
+        else:
+            os.symlink(os.path.basename(binp), path)
+        made.append(name)
+    return made, foreign
 
 
 def _atomic_write(path, data, mode=0o644):
@@ -4266,6 +4364,44 @@ def doctor(fix=False, as_json=False, coverage=False):
                 except OSError as e:
                     add("WARN", "fix", "chmod failed on launcher: %s" % e,
                         "chmod +x %s" % binp, kind="repair")
+
+    # -------- short command names (mr / mrtr): the terminal shortcut
+    if not os.path.exists(binp):
+        add("OK", "shortcut", "not installed — same as the launcher")
+    else:
+        need, foreign = [], []
+        for nm, pth in zip(SHORTCUT_NAMES, _shortcut_paths()):
+            if _shortcut_ok(pth):
+                continue
+            (foreign if os.path.lexists(pth) else need).append(nm)
+        if need or foreign:
+            bits = []
+            if need:
+                bits.append("%s missing" % ", ".join(need))
+            if foreign:
+                bits.append("%s held by another file" % ", ".join(foreign))
+            add("WARN", "shortcut", "; ".join(bits),
+                "these are what you type instead of the full name. doctor "
+                "--fix creates the missing ones (re-running install.sh does "
+                "too); a foreign file is never overwritten — move it yourself.",
+                check_id="shortcut", fixable=bool(need))
+            if fix and need:
+                try:
+                    made, held = _make_shortcuts()
+                    if made:
+                        add("OK", "fix applied", "created %s" % ", ".join(made),
+                            "", kind="repair", auto_fixed=True)
+                    if held:
+                        add("WARN", "fix",
+                            "left %s alone (another file holds it)"
+                            % ", ".join(held),
+                            "move that file, then re-run: minimalrouter "
+                            "doctor --fix", kind="repair")
+                except Exception as e:
+                    add("WARN", "fix", "shortcut not created: %s" % e,
+                        "re-run install.sh", kind="repair")
+        else:
+            add("OK", "shortcut", "mr · mrtr → %s" % os.path.basename(binp))
 
     local_bin = os.path.join(HOME, ".local", "bin")
     on_path = False
@@ -4649,6 +4785,10 @@ def doctor(fix=False, as_json=False, coverage=False):
             "This is also how a row can end up pointing at itself.")
     else:
         add("OK", "port %d" % PORT, "free — no server running")
+    # The one line every client question resolves to: where to point a tool.
+    add("OK", "endpoint",
+        "http://%s:%d/v1 — point any OpenAI-compatible client here"
+        % (HOST, PORT))
 
     pid = 0
     try:
@@ -4848,6 +4988,85 @@ def cmd_update(check_only=False, force=False):
     log("UPDATE %s -> %s" % (__version__, rtxt))
     print("updated %s -> %s. Restart the router: minimalrouter stop && "
           "minimalrouter" % (__version__, rtxt))
+    return 0
+
+
+ADD_USAGE = """Usage: minimalrouter add <base-url> [options]
+
+  --key KEY          API key, stored in rows.json (prefer --key-env)
+  --key-env VAR      name of a variable in ~/.hermes/.env (the secret stays there)
+  --keyless          no key — the default when neither of the above is given
+  --model ID         add just this model id (default: fetch /v1/models, add the set)
+  --name NAME        row name (default: <host>-<model-id>)
+  --api-mode MODE    chat_completions (default) or responses (auto-detected otherwise)
+  --user-agent UA    User-Agent header for client-gated gateways
+
+The SAME gate as the board's `a` key: fetch /v1/models when no model id is
+given, probe one candidate with a real completion, detect the wire mode, and
+only then save. Nothing is written unless the probe passes.
+"""
+
+
+def cmd_add(argv):
+    """`minimalrouter add <base-url>` — add a row from the terminal."""
+    opts = {"key": "", "key_env": "", "model": "", "name": "",
+            "api_mode": "", "user_agent": ""}
+    flags = {"--key": "key", "--key-env": "key_env", "--model": "model",
+             "--name": "name", "--api-mode": "api_mode",
+             "--user-agent": "user_agent"}
+    base = ""
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"):
+            print(ADD_USAGE)
+            return 0
+        if a == "--keyless":
+            opts["key"] = ""
+            opts["key_env"] = ""
+            i += 1
+            continue
+        if a.startswith("--"):
+            name, eq, val = a.partition("=")
+            if name not in flags:
+                print("minimalrouter add: unknown option %r\n" % name)
+                print(ADD_USAGE)
+                return 2
+            if not eq:
+                i += 1
+                if i >= len(argv):
+                    print("minimalrouter add: %s needs a value" % name)
+                    return 2
+                val = argv[i]
+            opts[flags[name]] = val
+        elif not base:
+            base = a
+        else:
+            print("minimalrouter add: unexpected argument %r" % a)
+            return 2
+        i += 1
+    if not base:
+        print(ADD_USAGE)
+        return 2
+    if opts["key"] and opts["key_env"]:
+        print("minimalrouter add: give --key or --key-env, not both")
+        return 2
+    try:
+        res = add_rows_from_base(base, key=opts["key"], model=opts["model"],
+                                 name=opts["name"], api_mode=opts["api_mode"],
+                                 user_agent=opts["user_agent"],
+                                 key_env=opts["key_env"])
+    except ValueError as e:
+        print("add failed: %s" % e)
+        return 1
+    print("verified %s in %.0fms — api_mode %s"
+          % (res["verified"], res.get("ms") or 0, res["api_mode"]))
+    print("added %d row(s): %s" % (res["saved"], ", ".join(res["added"])))
+    if res["advertised"] > res["saved"]:
+        print("  (%d of %d advertised ids kept — the auto-add cap; pass "
+              "--model for one specific id)" % (res["saved"], res["advertised"]))
+    print("rows land in %s — a running server picks them up on the next "
+          "request" % ROWS_PATH)
     return 0
 
 
@@ -5108,6 +5327,8 @@ def main():
             return 0
         print("Usage: minimalrouter presets [install|status|remove]")
         return 2
+    if args and args[0].lower() == "add":
+        return cmd_add(args[1:])
     if args and args[0].lower() == "stop":
         n, msg = stop_server()
         print("MinimalRouter: " + msg)

@@ -12,6 +12,46 @@ OpenAI-compatible request/response shape, the endpoint, or the install command);
 for backward-compatible features (new providers, classes, dashboard capability, CLI verbs);
 **PATCH** for fixes only.
 
+## [1.12.0] — 2026-12-31
+
+Terminal parity and a connect page: add a row without the board, type `mr`
+instead of the full name, and point any client at one documented endpoint.
+
+### Added
+
+- **`minimalrouter add <base-url>`.** The board's `a` key from a shell, with no
+  server running: the base's own `/v1/models` is fetched when no model id is
+  given, one candidate must pass a real completion before anything is written,
+  the wire mode is auto-detected, and the verified id leads the saved set.
+  Options: `--key`, `--key-env VAR` (stores the NAME — the value resolves from
+  `~/.hermes/.env` at runtime, so the secret never enters `rows.json`),
+  `--keyless`, `--model`, `--name`, `--api-mode`, `--user-agent`. `POST /api/add`
+  and the CLI now call one shared gate (`add_rows_from_base`), so the board and
+  the terminal cannot drift apart.
+- **`mr` and `mrtr` shortcuts.** The installers link both names beside the
+  launcher — symlinks to it on POSIX, so one repin covers all three names;
+  `.cmd` copies on Windows. A name already held by a foreign file is never
+  clobbered.
+- **"Connect your tool" page** (`docs/connect.md`): copy-paste blocks for
+  curl / the `openai` SDK / Hermes Agent / Claude Code / OpenCode against
+  `http://127.0.0.1:8790/v1`, the Codex CLI wire note (Codex currently accepts
+  only `wire_api = "responses"`; this router serves chat completions inward),
+  and the runs that verified three real clients end to end.
+
+### Changed
+
+- `doctor` prints an `endpoint` line on every report:
+  `http://127.0.0.1:8790/v1 — point any OpenAI-compatible client here`.
+- `doctor` gained a `shortcut` check: a missing `mr`/`mrtr` name is a WARN with
+  a fix, `doctor --fix` creates the names, and a foreign file holding one is
+  reported and left alone. Catalogue is now 26 ids (`shortcut` fixable).
+- README: the Hermes example now shows the current `providers:` block (the
+  legacy `custom_providers:` list is still read, but it is no longer the
+  documented shape); the CLI quick reference lists `add` and the short names.
+- Tests: 339 (13 new — the CLI add gate, `--key-env` storage, an end-to-end
+  `add` against a loopback upstream, the endpoint line, the shortcut check and
+  its repair). CI's install-smoke asserts the `mr`/`mrtr` names exist and run.
+
 ## [1.11.0] — 2026-12-31
 
 Presets leave the core: the provider registry is now an optional pack you install.

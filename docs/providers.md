@@ -37,6 +37,13 @@ every request — a hand edit or dashboard change takes effect immediately.
 
 A `key_env` value never lands in the file; inline keys do, hence mode 600.
 
+How a row gets added: the board's `a` key, `minimalrouter add <base-url>` from a
+shell (no server needed — the same fetch → probe → save gate), or `POST /api/add`
+while the server runs. In every path one candidate must pass a real completion
+before anything is written; with no model id given the base's own `/v1/models`
+supplies the set (verified id first, capped at 25). `--key-env VAR` stores the
+variable name and the value resolves from `~/.hermes/.env` at runtime.
+
 ## Fallback
 
 Rows sharing a model id (or listing each other's ids in `aliases`) form a chain in

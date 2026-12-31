@@ -115,7 +115,9 @@ Assert: installed engine sha == pushed `origin/main` engine sha; **no presets se
 fetches the pack); rows seeded with the keyless row first;
 `bridges/zcode-identity.json` present with
 the expected size (3487 bytes / 3014-char stable prefix — an installer that skips
-the asset ships a silently broken zcode route); `-h` works; a keyless completion
+the asset ships a silently broken zcode route); `-h` works; `mr -v` and `mrtr -v`
+print the same version as `minimalrouter -v` (the installer links the short
+names and doctor flags their absence); a keyless completion
 serves with zero keys; with the pack installed, `oauth add` resolves a known tool
 from it and the device flow issues a real user code. Use a per-process `HOME=` env,
 never `export HOME=` in a persistent shell (it leaks into later git operations).
