@@ -4570,3 +4570,255 @@ class TestV1121ConcurrencyAndShim(unittest.TestCase):
         self.assertEqual(len(disk), 360,
                          "F-A1 lock: lost updates under cross-process contention: %d"
                          % len(disk))
+
+
+class TestV1130ResponsesShim(unittest.TestCase):
+    """1.13.0: inbound POST /v1/responses — the Codex CLI wire.
+
+    Request shape is the one a real codex-cli 0.180.0 sends (captured 1 Jan
+    2027): model, stream, input items (message / function_call /
+    function_call_output), tools [{type:function, ...}] plus namespace/web
+    tools, tool_choice, parallel_tool_calls, reasoning, store, include,
+    prompt_cache_key, client_metadata. Only Chat-equivalent fields survive
+    translation; the answer is a Responses object or the Responses SSE
+    sequence.
+    """
+
+    def test_codex_shaped_request_translates_to_chat(self):
+        body = {
+            "model": "m1", "stream": True,
+            "input": [
+                {"type": "message", "role": "developer",
+                 "content": [{"type": "input_text", "text": "sys rules"}]},
+                {"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": "hello"}]},
+            ],
+            "tools": [
+                {"type": "function", "name": "exec_command",
+                 "description": "run", "parameters": {"type": "object"},
+                 "strict": False},
+                {"type": "namespace", "name": "multi_agent_v1", "tools": []},
+                {"type": "web_search", "external_web_access": True},
+            ],
+            "tool_choice": "auto", "parallel_tool_calls": True,
+            "reasoning": {"summary": "auto"}, "store": False,
+            "include": ["reasoning.encrypted_content"],
+            "prompt_cache_key": "abc", "client_metadata": {"x": "y"},
+        }
+        chat = mr.responses_to_chat(body)
+        self.assertEqual(chat["model"], "m1")
+        self.assertFalse(chat["stream"])
+        self.assertEqual([m["role"] for m in chat["messages"]],
+                         ["system", "user"])
+        self.assertEqual(chat["messages"][0]["content"], "sys rules")
+        self.assertEqual(len(chat["tools"]), 1)
+        self.assertEqual(chat["tools"][0]["function"]["name"], "exec_command")
+        self.assertEqual(chat["tool_choice"], "auto")
+        for dropped in ("reasoning", "store", "include", "prompt_cache_key",
+                        "client_metadata", "parallel_tool_calls"):
+            self.assertNotIn(dropped, chat,
+                             "unknown Responses key must not leak upstream")
+
+    def test_string_input_and_instructions(self):
+        chat = mr.responses_to_chat({"model": "m", "input": "hi",
+                                     "instructions": "be brief"})
+        self.assertEqual([m["role"] for m in chat["messages"]],
+                         ["system", "user"])
+        self.assertEqual(chat["messages"][1]["content"], "hi")
+
+    def test_function_call_and_output_become_chat_tool_messages(self):
+        chat = mr.responses_to_chat({"model": "m", "input": [
+            {"type": "message", "role": "user", "content": "run it"},
+            {"type": "function_call", "call_id": "c1",
+             "name": "exec_command", "arguments": '{"cmd":"ls"}'},
+            {"type": "function_call_output", "call_id": "c1",
+             "output": "file.txt"},
+        ]})
+        self.assertEqual([m["role"] for m in chat["messages"]],
+                         ["user", "assistant", "tool"])
+        self.assertEqual(chat["messages"][1]["tool_calls"][0]["id"], "c1")
+        self.assertEqual(chat["messages"][2]["tool_call_id"], "c1")
+        self.assertEqual(chat["messages"][2]["content"], "file.txt")
+
+    def test_empty_input_is_a_400(self):
+        with self.assertRaises(mr._HttpError) as cm:
+            mr.responses_to_chat({"model": "m", "input": []})
+        self.assertEqual(cm.exception.status, 400)
+
+    def test_chat_completion_to_response_object(self):
+        data = {"id": "chatcmpl-1",
+                "choices": [{"message": {"role": "assistant",
+                                         "content": "OK"},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2,
+                          "total_tokens": 7}}
+        resp = mr.chat_to_responses(data, "kilo-auto/free")
+        self.assertEqual(resp["object"], "response")
+        self.assertEqual(resp["status"], "completed")
+        self.assertEqual(resp["output"][0]["type"], "message")
+        self.assertEqual(resp["output"][0]["content"][0]["type"],
+                         "output_text")
+        self.assertEqual(resp["output"][0]["content"][0]["text"], "OK")
+        self.assertEqual(resp["usage"],
+                         {"input_tokens": 5, "output_tokens": 2,
+                          "total_tokens": 7})
+        self.assertEqual(resp["output_text"], "OK")
+
+    def test_tool_calls_become_function_call_items(self):
+        data = {"choices": [{"message": {
+            "role": "assistant", "content": "",
+            "tool_calls": [{"id": "call_1", "type": "function",
+                            "function": {"name": "exec_command",
+                                         "arguments": '{"cmd":"ls"}'}}]},
+            "finish_reason": "tool_calls"}]}
+        resp = mr.chat_to_responses(data, "m")
+        item = resp["output"][0]
+        self.assertEqual(item["type"], "function_call")
+        self.assertEqual(item["call_id"], "call_1")
+        self.assertEqual(item["name"], "exec_command")
+        self.assertEqual(item["arguments"], '{"cmd":"ls"}')
+
+    def test_length_finish_is_incomplete(self):
+        data = {"choices": [{"message": {"role": "assistant",
+                                         "content": "cut"},
+                             "finish_reason": "length"}]}
+        resp = mr.chat_to_responses(data, "m")
+        self.assertEqual(resp["status"], "incomplete")
+        self.assertEqual(resp["incomplete_details"],
+                         {"reason": "max_output_tokens"})
+
+    def _serve(self, rows, handler):
+        class Up(BaseHTTPRequestHandler):
+            def _reply(self, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length") or 0)
+                req = json.loads(self.rfile.read(ln) or b"{}")
+                self._reply({"id": "chatcmpl-up",
+                             "object": "chat.completion",
+                             "model": req.get("model", "m1"),
+                             "choices": [{"index": 0,
+                                          "finish_reason": "stop",
+                                          "message": {"role": "assistant",
+                                                      "content": "OK"}}],
+                             "usage": {"prompt_tokens": 3,
+                                       "completion_tokens": 1,
+                                       "total_tokens": 4}})
+
+            def log_message(self, fmt, *args):
+                pass
+
+        up = HTTPServer(("127.0.0.1", 0), Up)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        tmp = tempfile.TemporaryDirectory()
+        rows_path = os.path.join(tmp.name, "rows.json")
+        with open(rows_path, "w") as f:
+            json.dump([{"name": "r1",
+                        "base": "http://127.0.0.1:%d/v1"
+                        % up.server_address[1],
+                        "model": "m1", "key": "K"}], f)
+        saved = (mr.ROWS_PATH, mr.OAUTH_PROFILES_PATH, mr.OAUTH_PATH)
+        mr.ROWS_PATH = rows_path
+        mr.OAUTH_PROFILES_PATH = os.path.join(tmp.name, "none.json")
+        mr.OAUTH_PATH = os.path.join(tmp.name, "none2.json")
+        srv = HTTPServer(("127.0.0.1", 0), handler or mr.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return (srv, up, tmp, saved)
+
+    def _stop(self, srv, up, tmp, saved):
+        srv.shutdown()
+        srv.server_close()
+        up.shutdown()
+        up.server_close()
+        (mr.ROWS_PATH, mr.OAUTH_PROFILES_PATH, mr.OAUTH_PATH) = saved
+        tmp.cleanup()
+
+    def _post(self, port, body):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        c.request("POST", "/v1/responses", body=json.dumps(body),
+                  headers={"Content-Type": "application/json"})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, r.getheader("Content-Type") or "", data
+
+    def test_route_non_stream_returns_a_response_object(self):
+        srv, up, tmp, saved = self._serve(None, None)
+        try:
+            st, ctype, data = self._post(srv.server_address[1], {
+                "model": "m1", "input": "hi"})
+        finally:
+            self._stop(srv, up, tmp, saved)
+        self.assertEqual(st, 200)
+        body = json.loads(data)
+        self.assertEqual(body["object"], "response")
+        self.assertEqual(body["output"][0]["content"][0]["text"], "OK")
+
+    def test_route_stream_emits_the_event_sequence(self):
+        srv, up, tmp, saved = self._serve(None, None)
+        try:
+            st, ctype, data = self._post(srv.server_address[1], {
+                "model": "m1", "input": "hi", "stream": True})
+        finally:
+            self._stop(srv, up, tmp, saved)
+        self.assertEqual(st, 200)
+        self.assertIn("text/event-stream", ctype)
+        text = data.decode("utf-8", "replace")
+        events = [line.split(":", 1)[1].strip() for line in text.splitlines()
+                  if line.startswith("event:")]
+        self.assertEqual(events, [
+            "response.created", "response.in_progress",
+            "response.output_item.added", "response.content_part.added",
+            "response.output_text.delta", "response.output_text.done",
+            "response.content_part.done", "response.output_item.done",
+            "response.completed"])
+        joined = "".join(text.splitlines())
+        self.assertIn('"delta": "OK"', joined.replace('"\\"', '"'))
+
+    def test_route_stream_speaks_http11_for_codex_framing(self):
+        # Codex's HTTP client (hyper) rejects `Transfer-Encoding: chunked` on
+        # an HTTP/1.0 response — measured as every reconnect dying with
+        # "stream disconnected before completion: error sending request".
+        # The Responses stream must therefore answer as HTTP/1.1.
+        srv, up, tmp, saved = self._serve(None, None)
+        try:
+            import http.client
+            c = http.client.HTTPConnection(
+                "127.0.0.1", srv.server_address[1], timeout=15)
+            c.request("POST", "/v1/responses",
+                      body=json.dumps({"model": "m1", "input": "hi",
+                                       "stream": True}),
+                      headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            self.assertEqual(r.version, 11)
+            r.read()
+            c.close()
+        finally:
+            self._stop(srv, up, tmp, saved)
+
+    def test_route_unknown_model_is_404(self):
+        srv, up, tmp, saved = self._serve(None, None)
+        try:
+            st, _ctype, data = self._post(srv.server_address[1], {
+                "model": "nope", "input": "hi"})
+        finally:
+            self._stop(srv, up, tmp, saved)
+        self.assertEqual(st, 404)
+        self.assertIn(b"not in pool", data)
+
+    def test_route_bad_input_is_400_json(self):
+        srv, up, tmp, saved = self._serve(None, None)
+        try:
+            st, _ctype, data = self._post(srv.server_address[1], {
+                "model": "m1", "input": 5})
+        finally:
+            self._stop(srv, up, tmp, saved)
+        self.assertEqual(st, 400)
+        self.assertIn(b"input", data)

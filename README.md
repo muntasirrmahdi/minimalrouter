@@ -22,7 +22,7 @@ of every row in your terminal.
 | **Rate-limit discipline** | A 429 row records its `Retry-After` clock (both header forms) and re-enters the chain when it expires, instead of staying deferred forever. A bare 429 runs a jittered `0.5 * 2^n` curve capped at 8 s. Per-row concurrency defaults to 1 (0 = unlimited), and generic OAuth refresh is single-flight so a burst cannot replay a rotating token. |
 | **A real terminal dashboard** | Mission Control board out of the box: centered btop-class frame, block-pixel wordmark, 8 pixel-digit stat tiles (rows / models / serving / down / req-per-min / tokens-per-s / error % / uptime) that reconcile: serving + down + unprobed == rows, so no row is ever invisible, a dense table with provider, class, context window, latency, TPS, OK% and a live status vocabulary (OK/COOLDOWN/STALE/DEAD/GATED/EMPTY), multi-row marks with batch test/delete/park, a selected-row panel with TPS+CW gauges, a scrollable event tail, 14 themes (incl. Nous and Claude) + density + motion toggles. The board picks a layout tier from the live terminal height (wordmark and the detail panels scale down on short screens instead of clipping), pins every panel so the route table can never be starved, and `?` opens the full key reference as an overlay; the installer bundles it (Textual, in a dedicated venv), and if that setup isn't possible the core falls back to a stdlib curses board. |
 | **One-word provider connects** | An optional presets pack (name → base URL / login endpoints) makes a known tool a single word: `oauth add`, type the name, approve in the browser. The core ships **no presets** — `minimalrouter presets install` (board key `x`) fetches the pack. Unknown tools stay addable by pasting a base URL once. |
-| **Native translators** | Providers that need a transformed request (Responses-only gateways, Anthropic-Messages plan lanes) route through sibling transports in the same file — endpoints and identity assets are data, not code. A `/v1/messages` shim lets Claude Code use the same pool. |
+| **Native translators** | Providers that need a transformed request (Responses-only gateways, Anthropic-Messages plan lanes) route through sibling transports in the same file — endpoints and identity assets are data, not code. A `/v1/messages` shim lets Claude Code use the same pool; a `/v1/responses` shim does the same for Codex CLI, function-call loop included. |
 | **Runs anywhere Python runs** | Linux, macOS, Windows (native `install.ps1` or WSL2). One file, Python 3.8+ (CI tests 3.8–3.14), no database, no web UI, nothing to configure beyond a JSON file of rows. |
 
 ## Quick Install
@@ -164,9 +164,12 @@ Claude Code speaks the Anthropic `/v1/messages` format. MinimalRouter serves a s
 at `POST /v1/messages`: request/response and SSE translation, including
 `tool_use`/`tool_result` blocks, routed through the same row chain.
 
-Per-client copy-paste blocks — Hermes, Claude Code, OpenCode, the Codex CLI wire
-note, and the runs that verified them — live in
-[docs/connect.md](docs/connect.md).
+Codex CLI speaks only the OpenAI Responses wire (`wire_api = "responses"`). MinimalRouter
+serves a shim at `POST /v1/responses`: request/response and event-sequence translation,
+including Codex's function-call tool loop, routed through the same row chain.
+
+Per-client copy-paste blocks — Hermes, Claude Code, OpenCode, Codex CLI, and the runs
+that verified them — live in [docs/connect.md](docs/connect.md).
 
 ## CLI quick reference
 
@@ -241,6 +244,7 @@ API key from your own machine. Provider logins are separate (OAuth profiles).
 |---|---|---|
 | POST | `/v1/chat/completions` | OpenAI-format chat, streaming and non-streaming |
 | POST | `/v1/messages` | Anthropic Messages shim for Claude Code: request/response + SSE translation, tool_use/tool_result blocks; routes through the same row chain |
+| POST | `/v1/responses` | OpenAI Responses shim for Codex CLI: request/response + SSE event-sequence translation, function-call loop; routes through the same row chain |
 | GET | `/v1/models` | every pooled model id |
 | GET | `/health` | rows, models, classes, disabled count, serving/blocked, port |
 | GET | `/api/state` | rows + per-row state (provider, cw, tps, ok%, requests/tokens/errors, quota, retry_at, disabled) + pool stats (req/min, tok/s, err%, uptime, since-boot totals, avg ms) + probe progress + version + `presets` (installed count) + `proc` (rss_mb, threads) — what the dashboard reads |
@@ -263,7 +267,7 @@ the vendor's actual reason (and its suggested fix) survives the router boundary.
 | Document | What's covered |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | Engine map, request lifecycle, class system, translators, OAuth layer, lifecycle commands |
-| [docs/connect.md](docs/connect.md) | Point your coding agent at the pool: copy-paste blocks per client, the Codex wire note, and the verified runs |
+| [docs/connect.md](docs/connect.md) | Point your coding agent at the pool: copy-paste blocks per client, the Codex CLI block, and the verified runs |
 | [docs/providers.md](docs/providers.md) | Rows, fallback, registry, device-flow profiles, per-provider status and the traps that actually bite |
 | [docs/development.md](docs/development.md) | Live-vs-repo workflow, offline tests, the live verification battery, release checklist |
 | [docs/systemd.md](docs/systemd.md) | Optional systemd user unit (`install.sh --systemd`) |

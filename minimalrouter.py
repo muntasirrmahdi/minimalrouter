@@ -42,6 +42,7 @@ responses). No provider is hardcoded. Tokens are refreshed on demand.
 HTTP API:
   POST /v1/chat/completions   stream + non-stream, ordered fallback per model
   POST /v1/messages           Anthropic Messages shim (Claude Code), same pool
+  POST /v1/responses          OpenAI Responses shim (Codex CLI), same pool
   GET  /v1/models             union of configured models/aliases
   GET  /health
   GET  /api/state             rows + live per-row state
@@ -75,6 +76,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock, Semaphore, Thread, active_count
@@ -88,7 +90,7 @@ except ImportError:  # platform without curses -> main() degrades to serve
 # CHANGELOG and the git tag all derive from this one line. MAJOR.MINOR.PATCH per
 # semver.org: MAJOR on a breaking client contract, MINOR on backward-compatible
 # features, PATCH on fixes.
-__version__ = "1.12.1"
+__version__ = "1.13.0"
 
 HOME = os.path.expanduser("~")
 MR_HOME = os.path.join(HOME, ".minimalrouter")
@@ -2161,6 +2163,277 @@ def _anthropic_sse(handler, anth):
     handler._chunk(b"")
 
 
+# --- OpenAI Responses compatibility (Codex CLI) ------------------------------
+# Codex CLI speaks only the Responses wire (`wire_api = "responses"` — the only
+# supported value in its config reference). This shim translates the request to
+# OpenAI Chat, runs the same row chain, and answers in Responses shape (a JSON
+# Response object, or the Responses SSE event sequence). A protocol adapter
+# exactly like the Anthropic shim above — never a second router.
+RESPONSES_TOOL_CAP = 128  # chat gateways cap tool lists; Codex sends 8–20
+
+
+def _uuid_id(prefix):
+    return prefix + uuid.uuid4().hex
+
+
+def _resp_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _responses_parts(content):
+    """Responses message content -> (text, [image urls])."""
+    if isinstance(content, str):
+        return content, []
+    texts, images = [], []
+    for part in content if isinstance(content, list) else []:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if kind in ("input_text", "output_text", "text"):
+            texts.append(str(part.get("text", "")))
+        elif kind in ("input_image", "image_url"):
+            url = part.get("image_url")
+            if isinstance(url, dict):
+                url = url.get("url")
+            if url:
+                images.append(str(url))
+    return "".join(texts), images
+
+
+def responses_to_chat(body):
+    """Responses request -> OpenAI Chat request (pure).
+
+    Codex sends `model`, `stream`, `input` (message / function_call /
+    function_call_output items), `tools` [{type:function, name, description,
+    parameters, strict}], `tool_choice`, `parallel_tool_calls`, `reasoning`,
+    `store`, `include`, `prompt_cache_key`, `client_metadata`. ONLY fields
+    with a Chat equivalent are carried; everything else is dropped so an
+    upstream never sees keys it may reject.
+    """
+    model = body.get("model", "")
+    if not isinstance(model, str):
+        raise _HttpError(400, "model must be a string")
+    msgs = []
+    instr = body.get("instructions")
+    if isinstance(instr, str) and instr.strip():
+        msgs.append({"role": "system", "content": instr})
+    inp = body.get("input")
+    if isinstance(inp, str):
+        inp = [{"type": "message", "role": "user", "content": inp}]
+    if inp is None:
+        inp = []
+    if not isinstance(inp, list):
+        raise _HttpError(400, "input must be a string or a list")
+    calls = []  # consecutive function_call items -> ONE assistant message
+
+    def _flush_calls():
+        if calls:
+            msgs.append({"role": "assistant", "content": "",
+                         "tool_calls": list(calls)})
+            del calls[:]
+
+    for item in inp:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type", "message")
+        if kind == "message":
+            _flush_calls()
+            role = item.get("role", "user")
+            if role in ("developer", "system"):
+                role = "system"
+            elif role not in ("user", "assistant"):
+                role = "user"
+            text, images = _responses_parts(item.get("content"))
+            if images:
+                parts = []
+                if text:
+                    parts.append({"type": "text", "text": text})
+                parts.extend({"type": "image_url", "image_url": {"url": u}}
+                             for u in images)
+                msgs.append({"role": role, "content": parts})
+            else:
+                msgs.append({"role": role, "content": text})
+        elif kind == "function_call":
+            calls.append({"id": item.get("call_id") or _uuid_id("call_"),
+                          "type": "function",
+                          "function": {"name": item.get("name", ""),
+                                       "arguments": item.get("arguments")
+                                       or "{}"}})
+        elif kind == "function_call_output":
+            _flush_calls()
+            out = item.get("output")
+            if not isinstance(out, str):
+                out = json.dumps(out) if out is not None else ""
+            msgs.append({"role": "tool",
+                         "tool_call_id": item.get("call_id") or "",
+                         "content": out})
+        # reasoning / item_reference / anything else: dropped (no Chat shape)
+    _flush_calls()
+    if not msgs:
+        raise _HttpError(400, "input is empty")
+    out = {"model": model, "messages": msgs, "stream": False}
+    tools = body.get("tools")
+    if isinstance(tools, list):
+        chat_tools = []
+        for t in tools[:RESPONSES_TOOL_CAP]:
+            if not isinstance(t, dict) or t.get("type") != "function":
+                continue
+            chat_tools.append({"type": "function",
+                               "function": {
+                                   "name": t.get("name", ""),
+                                   "description": t.get("description", ""),
+                                   "parameters": t.get("parameters") or {}}})
+        if chat_tools:
+            out["tools"] = chat_tools
+    tc = body.get("tool_choice")
+    if isinstance(tc, str):
+        if tc in ("auto", "none", "required"):
+            out["tool_choice"] = tc
+    elif isinstance(tc, dict):
+        if tc.get("type") == "function" and tc.get("name"):
+            out["tool_choice"] = {"type": "function",
+                                  "function": {"name": tc["name"]}}
+        elif tc.get("type") == "auto":
+            out["tool_choice"] = "auto"
+        elif tc.get("type") == "none":
+            out["tool_choice"] = "none"
+    mot = body.get("max_output_tokens")
+    if mot is not None:
+        out["max_tokens"] = _resp_int(mot, 1024) or 1024
+    for k in ("temperature", "top_p"):
+        if body.get(k) is not None:
+            out[k] = body[k]
+    return out
+
+
+def chat_to_responses(data, model, rid=None):
+    """OpenAI Chat completion -> Responses Response object (pure)."""
+    data = data if isinstance(data, dict) else {}
+    choices = data.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices else {}
+    if not isinstance(choice, dict):
+        choice = {}
+    msg = choice.get("message") or {}
+    if not isinstance(msg, dict):
+        msg = {}
+    text = msg.get("content")
+    if isinstance(text, list):
+        text = "".join(str(x.get("text", "")) for x in text
+                       if isinstance(x, dict))
+    text = str(text) if text else ""
+    output = []
+    if text:
+        output.append({"id": _uuid_id("msg_"), "type": "message",
+                       "status": "completed", "role": "assistant",
+                       "content": [{"type": "output_text", "text": text,
+                                    "annotations": []}]})
+    for tc in msg.get("tool_calls") or []:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        output.append({"id": _uuid_id("fc_"), "type": "function_call",
+                       "status": "completed",
+                       "call_id": tc.get("id") or _uuid_id("call_"),
+                       "name": fn.get("name", ""),
+                       "arguments": fn.get("arguments") or "{}"})
+    usage = data.get("usage") or {}
+    if not isinstance(usage, dict):
+        usage = {}
+    pin = _resp_int(usage.get("prompt_tokens"))
+    pout = _resp_int(usage.get("completion_tokens"))
+    ptot = _resp_int(usage.get("total_tokens"), pin + pout)
+    finish = choice.get("finish_reason") or "stop"
+    status = "incomplete" if finish == "length" else "completed"
+    resp = {"id": rid or _uuid_id("resp_"), "object": "response",
+            "created_at": int(time.time()), "status": status,
+            "model": model, "output": output,
+            "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
+            "usage": {"input_tokens": pin, "output_tokens": pout,
+                      "total_tokens": ptot},
+            "output_text": text}
+    if status == "incomplete":
+        resp["incomplete_details"] = {"reason": "max_output_tokens"}
+    return resp
+
+
+def _responses_sse(handler, resp):
+    """Emit the Responses SSE event sequence for a buffered Response."""
+    handler._responded = True
+    # Codex's HTTP client (hyper) rejects `Transfer-Encoding: chunked` on an
+    # HTTP/1.0 response (invalid framing → "stream disconnected before
+    # completion"). This one response speaks HTTP/1.1 + Connection: close so
+    # the chunked stream is legal; the rest of the server stays HTTP/1.0.
+    handler.protocol_version = "HTTP/1.1"
+    handler.close_connection = True
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("Connection", "close")
+    handler.send_header("Transfer-Encoding", "chunked")
+    handler.end_headers()
+    seq = [0]
+
+    def ev(name, obj):
+        seq[0] += 1
+        obj = dict(obj, type=name, sequence_number=seq[0])
+        handler._chunk(("event: %s\ndata: %s\n\n"
+                        % (name, json.dumps(obj))).encode())
+
+    started = {"id": resp["id"], "object": "response",
+               "created_at": resp["created_at"], "status": "in_progress",
+               "model": resp["model"], "output": [],
+               "parallel_tool_calls": True, "tool_choice": "auto",
+               "tools": []}
+    ev("response.created", {"response": started})
+    ev("response.in_progress", {"response": started})
+    for index, item in enumerate(resp.get("output") or []):
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "function_call":
+            ev("response.output_item.added", {
+                "output_index": index,
+                "item": dict(item, status="in_progress", arguments="")})
+            ev("response.function_call_arguments.delta", {
+                "output_index": index, "item_id": item["id"],
+                "delta": item.get("arguments") or ""})
+            ev("response.function_call_arguments.done", {
+                "output_index": index, "item_id": item["id"],
+                "arguments": item.get("arguments") or ""})
+            ev("response.output_item.done", {"output_index": index,
+                                             "item": item})
+            continue
+        text = ""
+        for part in item.get("content") or []:
+            if isinstance(part, dict) and part.get("type") == "output_text":
+                text = part.get("text", "")
+        ev("response.output_item.added", {
+            "output_index": index,
+            "item": {"id": item["id"], "type": "message",
+                     "status": "in_progress", "role": "assistant",
+                     "content": []}})
+        ev("response.content_part.added", {
+            "output_index": index, "item_id": item["id"], "content_index": 0,
+            "part": {"type": "output_text", "text": "", "annotations": []}})
+        ev("response.output_text.delta", {
+            "output_index": index, "item_id": item["id"], "content_index": 0,
+            "delta": text, "logprobs": []})
+        ev("response.output_text.done", {
+            "output_index": index, "item_id": item["id"], "content_index": 0,
+            "text": text, "logprobs": []})
+        ev("response.content_part.done", {
+            "output_index": index, "item_id": item["id"], "content_index": 0,
+            "part": {"type": "output_text", "text": text, "annotations": []}})
+        ev("response.output_item.done", {"output_index": index, "item": item})
+    final_ev = "response.completed"
+    if resp.get("status") == "incomplete":
+        final_ev = "response.incomplete"
+    ev(final_ev, {"response": resp})
+    handler._chunk(b"")
+
+
 def add_rows_from_base(base, key="", model="", name="", api_mode="",
                        user_agent="", key_env=""):
     """The add gate: fetch -> probe (test-before-save) -> detect -> save.
@@ -2430,7 +2703,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/":
             msg = ("MinimalRouter — terminal UI: run `minimalrouter`\n"
                    "API: POST http://%s:%d/v1/chat/completions\n"
-                   % (HOST, PORT))
+                   "     POST http://%s:%d/v1/messages   (Anthropic wire)\n"
+                   "     POST http://%s:%d/v1/responses  (OpenAI Responses wire)\n"
+                   % (HOST, PORT, HOST, PORT, HOST, PORT))
             return self._send(200, raw=msg.encode(), ctype="text/plain")
         if p == "/health":
             rows = all_rows()
@@ -2490,6 +2765,21 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("stream"):
                 return _anthropic_sse(self, anth)
             return self._send(200, anth)
+        if p in ("/v1/responses", "/responses"):
+            # Codex CLI wire (wire_api = "responses"). The request is translated
+            # to Chat and runs the SAME row chain as /v1/chat/completions; the
+            # answer is a Responses object (JSON) or the Responses SSE sequence.
+            model = body.get("model", "")
+            if not isinstance(model, str):
+                raise _HttpError(400, "model must be a string")
+            chat_body = responses_to_chat(body)
+            status, data, err = _messages_chain(chat_body, model)
+            if status != 200:
+                return self._send(status, {"error": err or "all rows failed"})
+            resp = chat_to_responses(data, model)
+            if body.get("stream"):
+                return _responses_sse(self, resp)
+            return self._send(200, resp)
         if p == "/api/refresh":
             pid = body.get("provider", "")
             if pid is None:

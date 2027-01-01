@@ -143,32 +143,50 @@ The model reference is `minimalrouter/<model-id>`. The key is `providers`
 was not installed on the machine this page was written on — the block follows
 that documentation, it was not run here.
 
-## Codex CLI — one wall to know about
+## Codex CLI
 
-Codex's configuration supports custom providers in `~/.codex/config.toml`:
+Codex speaks only the OpenAI Responses wire: its configuration reference
+documents `model_providers.<id>.wire_api` as `responses` — *the only supported
+value*, and `wire_api = "chat"` is rejected at startup. MinimalRouter answers
+that wire at `POST /v1/responses`: every request is translated to chat and
+runs the same row chain, and the answer comes back as a Responses object or
+the Responses SSE sequence — the shell tool loop included.
 
 ```toml
+# ~/.codex/config.toml
 model = "kilo-auto/free"
 model_provider = "minimalrouter"
 
 [model_providers.minimalrouter]
 name = "MinimalRouter"
 base_url = "http://127.0.0.1:8790/v1"
-env_key = "MINIMALROUTER_API_KEY"
+env_key = "MINIMALROUTER_API_KEY"   # any value; the router ignores auth
+wire_api = "responses"
 ```
 
-**The wall:** Codex's current configuration reference documents
-`model_providers.<id>.wire_api` as `responses` — *the only supported value* —
-and older `wire_api = "chat"` configs are rejected at startup. MinimalRouter
-serves the chat-completions wire inward (plus Anthropic Messages); it has no
-inbound `/v1/responses` route yet. So a current Codex cannot complete a turn
-through this router, and this block is here so the day the inbound Responses
-shim ships, the config is already written. Until then use Hermes, Claude Code
-or OpenCode above.
+```sh
+MINIMALROUTER_API_KEY=unused codex exec "Reply with exactly: OK"
+```
+
+Notes that cost real debugging time:
+
+- Codex's HTTP client rejects `Transfer-Encoding: chunked` on an HTTP/1.0
+  response (`stream disconnected before completion: error sending request` on
+  every reconnect). The `/v1/responses` stream therefore answers as HTTP/1.1
+  with `Connection: close`; the rest of the server stays HTTP/1.0.
+- Codex sends `namespace` and `web_search` tool kinds alongside its function
+  tools; only `function` tools have a chat shape, so those are the ones carried
+  (`exec_command`, `write_stdin`, `view_image`, `list_agent_models`). The shell
+  loop — run a command, feed the result back — is what a coding turn depends
+  on, and it works.
+- Codex prints `warning: Model metadata for <id> not found` for pool ids it
+  does not know. It is a notice; the turn completes.
+- The stream is emitted from a buffered upstream completion: the full event
+  sequence arrives after the upstream finishes, not token by token.
 
 ## Verified runs
 
-Run against a live router (v1.12.0, this machine) across 31 Dec 2026 and
+Run against a live router (v1.12.0–1.13.0, this machine) across 31 Dec 2026 and
 1 Jan 2027, each proving the full round trip client → `127.0.0.1:8790` → pool
 row → response:
 
@@ -176,6 +194,7 @@ row → response:
 | --- | --- | --- | --- |
 | `openai` Python SDK 2.54.0 | chat completions | the Python block above, `kilo-auto/free` | printed `OK`; router log `OK kilo-auto/free via kilocode-kilo-auto-free 1.4s` |
 | Claude Code (real binary) | Anthropic Messages | the `--settings` block, `-p "Reply with exactly: OK"` | printed `OK`; the pool request counter (`total_req` in `/api/state`) rose 27 → 28 (the `/v1/messages` path records attempts in the counters, it writes no per-request `OK` line to the router log) |
+| codex-cli 0.180.0 (real binary) | OpenAI Responses | `codex exec "Reply with exactly: OK"`, then `codex exec "Run the shell command 'echo hello-from-codex' and then answer with exactly its output."` | printed `OK` (codex's own meter 7,781 tokens) and `hello-from-codex` after running `/bin/bash -lc` (meter 16,322); the per-row counters moved 0 → 3 requests (`kilocode-free` 2, `kilocode-kilo-auto-free` 1 — one text turn plus the two calls of the tool loop) |
 | Hermes Agent | chat completions | `hermes --provider minimalrouter -m kilo-auto/free -z "Reply with exactly: OK"` | printed `OK`; router log `OK kilo-auto/free via kilocode-kilo-auto-free stream 31.8s`; `state.db` shows the turn billed to `http://127.0.0.1:8790/v1` |
 
 The pool contents differ from machine to machine — substitute an id your own

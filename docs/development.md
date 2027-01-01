@@ -87,7 +87,7 @@ spend fractions of a cent — say so before touching them.
 9. `/api/refresh` honesty: real rotation where a refresh token exists (re-probe a
    completion after a single-use rotation to prove persistence), plain "no refresh
    token" where none exists, honest error for unknown profiles.
-10. Error shapes: unknown model 404, malformed JSON 400; `/v1/messages` returns 200 with Anthropic `content`/`stop_reason` (use a fake upstream with a `tool_calls` payload to prove `tool_use` translation).
+10. Error shapes: unknown model 404, malformed JSON 400; `/v1/messages` returns 200 with Anthropic `content`/`stop_reason` (use a fake upstream with a `tool_calls` payload to prove `tool_use` translation); `/v1/responses` returns 200 with a Response object (`output_text` / `function_call` items) or the Responses SSE event sequence (prove the function-call loop with a fake upstream `tool_calls` payload).
 11. `stop`: live-kill frees the port and clears the pid file; a stale pid file with
     a dead PID is cleared; a same-named copy elsewhere survives. For the zombie
     edge, start the server as an unreaped child and stop it — the pid file must

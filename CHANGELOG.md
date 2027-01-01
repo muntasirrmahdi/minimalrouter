@@ -12,6 +12,47 @@ OpenAI-compatible request/response shape, the endpoint, or the install command);
 for backward-compatible features (new providers, classes, dashboard capability, CLI verbs);
 **PATCH** for fixes only.
 
+## [1.13.0] — 2027-01-02
+
+Adds the inbound OpenAI Responses wire. Codex CLI's configuration accepts only
+`wire_api = "responses"`, so until now a Codex could not complete a turn
+through this router. `POST /v1/responses` now translates every request to chat
+and runs the same row chain — a Codex turn, including its shell tool loop,
+completes through the pool.
+
+### Added
+
+- **`POST /v1/responses` — OpenAI Responses wire (Codex CLI).** The request is
+  translated to chat (`input` as a string or message / function_call /
+  function_call_output items, `instructions`, function tools, `tool_choice`,
+  `max_output_tokens`) and the answer is translated back: a Response object
+  whose `output` carries `output_text` / `function_call` items with usage in
+  Responses token names, or the Responses SSE sequence
+  (`response.created` … `response.output_text.delta` …
+  `response.completed`) when `stream` is true. Only fields with a chat
+  equivalent go upstream; `reasoning`, `store`, `include`, `prompt_cache_key`
+  and `client_metadata` are dropped.
+- **Verified with the real client, not a mock:** codex-cli 0.180.0 completed a
+  text turn (`codex exec "Reply with exactly: OK"` → `OK`) and a tool loop
+  (`Run the shell command 'echo hello-from-codex'…` → codex ran
+  `/bin/bash -lc`, its `function_call_output` came back as a chat `tool`
+  message, and the turn finished with `hello-from-codex`). The runs and their
+  evidence are in [docs/connect.md](docs/connect.md).
+
+Known limits of the shim: Codex's `namespace` and `web_search` tool kinds have
+no chat shape and are dropped (the `function` tools — `exec_command`,
+`write_stdin`, `view_image`, `list_agent_models` — are carried), and the event
+stream is emitted from a buffered upstream completion (one text delta, not
+token-by-token).
+
+### Fixed
+
+- **The Responses SSE head speaks HTTP/1.1 with `Connection: close`.** Codex's
+  HTTP client rejects `Transfer-Encoding: chunked` on an HTTP/1.0 response;
+  measured as `stream disconnected before completion: error sending request`
+  across five reconnects. That one response overrides the server's HTTP/1.0
+  framing; the rest of the server is unchanged.
+
 ## [1.12.1] — 2027-01-01
 
 Fixes from the v1.12.0 end-to-end audit: concurrent `minimalrouter add`
