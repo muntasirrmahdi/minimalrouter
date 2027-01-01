@@ -174,7 +174,7 @@ note, and the runs that verified them — live in
 |---|---|
 | `minimalrouter` | dashboard + server in one process (the installer also links `mr` and `mrtr` to it) |
 | `minimalrouter serve` | headless server |
-| `minimalrouter add <base-url>` | add a row from the terminal: fetch `/v1/models` when no model id is given, probe one candidate, save only after a real completion — the same gate as board key `a` (`--key`, `--key-env`, `--model`, `--name`, `--api-mode`, `--user-agent`) |
+| `minimalrouter add <base-url>` | add a row from the terminal: fetch `/v1/models` when no model id is given, probe one candidate, save only after a real completion — the same gate as board key `a` (`--key`, `--key-env`, `--keyless`, `--model`, `--name`, `--api-mode`, `--user-agent`) |
 | `minimalrouter stop` | stop by verified PID (never a pattern match); clears a stale pid file only after the PID is proven dead |
 | `minimalrouter refresh [id]` | force OAuth refresh now; providers with no refresh token say so plainly |
 | `minimalrouter oauth add` | create a profile (registry name or a base URL once) |

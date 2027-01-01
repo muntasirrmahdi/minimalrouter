@@ -73,17 +73,22 @@ providers:
   minimalrouter:
     name: MinimalRouter
     base_url: "http://127.0.0.1:8790/v1"
-    model: "openai/gpt-oss-20b"     # any id from /v1/models
+    model: "kilo-auto/free"         # any id from /v1/models
     discover_models: true           # fills the model list from /v1/models
 ```
 
 No key line is needed: the router ignores auth. Then run anything against it:
 
 ```sh
-hermes --provider minimalrouter -m openai/gpt-oss-20b -z "Reply with exactly: OK"
+hermes --provider minimalrouter -m kilo-auto/free -z "Reply with exactly: OK"
 ```
 
 `-z` takes the next word as the prompt, so keep it last in the command.
+
+Pick an id whose upstream accepts the payload Hermes sends (tool definitions
+and the reasoning fields): on the machine this page was written on,
+`openai/gpt-oss-20b` was refused upstream both times it was tried, while
+`kilo-auto/free` completed the turn.
 
 ## Claude Code
 
@@ -163,15 +168,15 @@ or OpenCode above.
 
 ## Verified runs
 
-Run against a live router (v1.12.0, 31 Dec 2026) on this machine, in this
-order, each proving the full round trip client → `127.0.0.1:8790` → pool row →
-response:
+Run against a live router (v1.12.0, this machine) across 31 Dec 2026 and
+1 Jan 2027, each proving the full round trip client → `127.0.0.1:8790` → pool
+row → response:
 
 | client | wire | what was run | result |
 | --- | --- | --- | --- |
-| `openai` Python SDK 2.54.0 | chat completions | the Python block above, `kilo-auto/free` | `OK` |
-| Claude Code (real binary) | Anthropic Messages | the `--settings` block, `-p "Reply with exactly: OK"` | printed `OK`; router log `OK kilo-auto/free via kilocode-free` |
-| Hermes Agent | chat completions | `hermes --provider minimalrouter -m openai/gpt-oss-20b -z "Reply with exactly: OK"` | printed `OK` |
+| `openai` Python SDK 2.54.0 | chat completions | the Python block above, `kilo-auto/free` | printed `OK`; router log `OK kilo-auto/free via kilocode-kilo-auto-free 1.4s` |
+| Claude Code (real binary) | Anthropic Messages | the `--settings` block, `-p "Reply with exactly: OK"` | printed `OK`; the pool request counter (`total_req` in `/api/state`) rose 27 → 28 (the `/v1/messages` path records attempts in the counters, it writes no per-request `OK` line to the router log) |
+| Hermes Agent | chat completions | `hermes --provider minimalrouter -m kilo-auto/free -z "Reply with exactly: OK"` | printed `OK`; router log `OK kilo-auto/free via kilocode-kilo-auto-free stream 31.8s`; `state.db` shows the turn billed to `http://127.0.0.1:8790/v1` |
 
 The pool contents differ from machine to machine — substitute an id your own
 `/v1/models` lists.

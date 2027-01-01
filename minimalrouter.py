@@ -15,7 +15,7 @@ from a label):
 Usage:
   minimalrouter              server + terminal dashboard
   minimalrouter serve        server only (for tmux / systemd)
-  minimalrouter add <url>    add a row from the terminal: fetch, probe, save
+  minimalrouter add <base-url>  add a row from the terminal: fetch, probe, save
                              (same gate as the board's a key; no server needed)
   minimalrouter oauth add    add a provider: paste its base URL, endpoints are found interactively
   minimalrouter oauth list   profiles and their connection state
@@ -70,6 +70,7 @@ import re
 import shutil
 import socket
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -87,7 +88,7 @@ except ImportError:  # platform without curses -> main() degrades to serve
 # CHANGELOG and the git tag all derive from this one line. MAJOR.MINOR.PATCH per
 # semver.org: MAJOR on a breaking client contract, MINOR on backward-compatible
 # features, PATCH on fixes.
-__version__ = "1.12.0"
+__version__ = "1.12.1"
 
 HOME = os.path.expanduser("~")
 MR_HOME = os.path.join(HOME, ".minimalrouter")
@@ -110,6 +111,135 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 UPDATE_RAW = "https://raw.githubusercontent.com/muntasirrmahdi/minimalrouter/main"
 ROW_LOCK = Lock()
 ROW_STATE = {}
+
+
+def _atomic_write_core(path, data, mode):
+    """Write bytes `data` to a UNIQUE temp beside `path`, then os.replace into place.
+
+    The pre-1.12.1 writers put every writer on ONE fixed `<path>.tmp` name. Two
+    PROCESSES writing the same file then collided: the first os.replace moved
+    the temp away and the second raised FileNotFoundError, and both wrote
+    through one handle so the later swap kept only one update (audit F-A1,
+    1 Jan 2027: 5/8 two-process `minimalrouter add` trials dropped a row,
+    6-way kept 4/6). mkstemp gives every writer its own temp in the target's
+    directory, so names never collide and the swap stays atomic.
+    """
+    workdir = os.path.dirname(path) or "."
+    os.makedirs(workdir, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=workdir,
+                               prefix=os.path.basename(path) + "_",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if mode is not None:
+            try:
+                os.chmod(tmp, mode)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_replace_text(path, text, mode=None):
+    """Text edition of _atomic_write_core (UTF-8)."""
+    _atomic_write_core(path, text.encode("utf-8"), mode)
+
+
+def _atomic_replace_text_bytes(path, data, mode=0o644):
+    """Bytes edition of _atomic_write_core (existing _atomic_write callers)."""
+    _atomic_write_core(path, data, mode)
+
+
+class _FileLock:
+    """Exclusive cross-PROCESS lock on a sidecar file (flock / msvcrt).
+
+    ROW_LOCK is a threading.Lock — it serializes THREADS inside one process
+    only. `minimalrouter add` runs in its own process, so the whole
+    read -> modify -> write cycle needs a kernel lock as well. The lock rides a
+    SEPARATE `.lock` file so os.replace-ing the data file never confuses
+    waiters. Names never collide because every waiter opens the same path.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.fd = None
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        if IS_WINDOWS:
+            import msvcrt
+            if os.fstat(self.fd).st_size == 0:
+                os.write(self.fd, b"\0")
+            # LK_LOCK already retries ~10x at 1s and then raises; loop so a
+            # slow holder never turns a wait into an exception.
+            while True:
+                os.lseek(self.fd, 0, 0)
+                try:
+                    msvcrt.locking(self.fd, msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            try:
+                if IS_WINDOWS:
+                    import msvcrt
+                    os.lseek(self.fd, 0, 0)
+                    msvcrt.locking(self.fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.fd, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+        return False
+
+
+class _RowsWriteLock:
+    """Thread lock + cross-process lock for one rows.json read-modify-write.
+
+    Order is fixed everywhere (thread lock first, then the file lock) so two
+    threads in one process can never deadlock against each other; the file
+    lock is what makes a CLI `add` and a server `/api/add` atomic together.
+    """
+
+    def __enter__(self):
+        ROW_LOCK.acquire()
+        try:
+            self._file = _FileLock(ROWS_PATH + ".lock")
+            self._file.__enter__()
+        except BaseException:
+            ROW_LOCK.release()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self._file.__exit__(*exc)
+        finally:
+            ROW_LOCK.release()
+        return False
+
+
+def rows_write_lock():
+    """Guard one rows.json read->modify->write cycle (threads AND processes)."""
+    return _RowsWriteLock()
 # Three connection classes. Class is always DERIVED from row shape, never from a label.
 VALID_CLASSES = ("api", "oauth", "keyless")
 
@@ -233,15 +363,9 @@ PRESETS_PACK_REL = "presets/provider-registry.json"
 
 def write_oauth_profiles(profiles):
     os.makedirs(MR_HOME, exist_ok=True)
-    tmp = OAUTH_PROFILES_PATH + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump({"profiles": profiles}, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, OAUTH_PROFILES_PATH)
-    try:
-        os.chmod(OAUTH_PROFILES_PATH, 0o600)
-    except OSError:
-        pass
+    _atomic_replace_text(OAUTH_PROFILES_PATH,
+                         json.dumps({"profiles": profiles}, indent=2) + "\n",
+                         0o600)
 
 
 def read_oauth_profiles():
@@ -450,15 +574,7 @@ def read_oauth():
 
 def write_oauth(data):
     os.makedirs(MR_HOME, exist_ok=True)
-    tmp = OAUTH_PATH + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=1)
-        f.write("\n")
-    os.replace(tmp, OAUTH_PATH)
-    try:
-        os.chmod(OAUTH_PATH, 0o600)
-    except OSError:
-        pass
+    _atomic_replace_text(OAUTH_PATH, json.dumps(data, indent=1) + "\n", 0o600)
 
 
 def read_rows():
@@ -548,20 +664,12 @@ def enabled_rows():
 
 def write_rows(rows):
     os.makedirs(MR_HOME, exist_ok=True)
-    tmp = ROWS_PATH + ".tmp"
     # A key_env row's key is INJECTED by read_rows() from ~/.hermes/.env, so a
     # read-modify-write (disable toggle, reorder, add) would otherwise copy every
     # resolved secret into rows.json. Persist the env reference, never the value.
     rows = [{k: v for k, v in r.items() if k != "key"} if r.get("key_env") else r
             for r in rows]
-    with open(tmp, "w") as f:
-        json.dump(rows, f, indent=1)
-        f.write("\n")
-    os.replace(tmp, ROWS_PATH)
-    try:
-        os.chmod(ROWS_PATH, 0o600)
-    except OSError:
-        pass
+    _atomic_replace_text(ROWS_PATH, json.dumps(rows, indent=1) + "\n", 0o600)
 
 
 def _is_self_base(base):
@@ -1815,6 +1923,8 @@ def anthropic_to_openai(body):
                 texts.append(str(b.get("text", "")))
             elif t == "image":
                 src = b.get("source") or {}
+                if not isinstance(src, dict):
+                    raise _HttpError(400, "image block 'source' must be an object")
                 if src.get("type") == "base64" and src.get("data"):
                     images.append("data:%s;base64,%s"
                                   % (src.get("media_type", "image/png"), src["data"]))
@@ -2120,7 +2230,7 @@ def add_rows_from_base(base, key="", model="", name="", api_mode="",
     to_save = [verified] if name else (
         [verified] + [m for m in candidates if m != verified])
     added = []
-    with ROW_LOCK:
+    with rows_write_lock():
         rows = read_rows()  # file rows only: never persist OAuth rows
         for m in to_save:
             new_row = dict(used, model=m)
@@ -2461,7 +2571,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/remove":
             name = _str_field(body, "name")
-            with ROW_LOCK:
+            with rows_write_lock():
                 oauth_names = {r["name"] for r in oauth_rows()}
                 if name in oauth_names:
                     return self._send(400, {
@@ -2480,7 +2590,7 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/disable":
             name = _str_field(body, "name")
             flag = bool(body.get("disabled", True))
-            with ROW_LOCK:
+            with rows_write_lock():
                 rows = read_rows()
                 for r in rows:
                     if r["name"] == name:
@@ -3837,14 +3947,8 @@ def _doctor_history_append(version, entries):
             old = []
         old = old[-(DOCTOR_HISTORY_MAX - 1):]
         old.append(line)
-        tmp = DOCTOR_HISTORY_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write("\n".join(old) + "\n")
-        os.replace(tmp, DOCTOR_HISTORY_PATH)
-        try:
-            os.chmod(DOCTOR_HISTORY_PATH, 0o600)
-        except OSError:
-            pass
+        _atomic_replace_text(DOCTOR_HISTORY_PATH,
+                             "\n".join(old) + "\n", 0o600)
     except OSError:
         pass
 
@@ -4016,10 +4120,7 @@ def _atomic_write(path, data, mode=0o644):
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
+    _atomic_replace_text_bytes(path, data, mode)
     try:
         os.chmod(path, mode)
     except OSError:
@@ -4109,15 +4210,7 @@ def _restore_registry_fields():
                 continue
             base[k] = v
         merged[pid] = base
-    tmp = PROVIDER_REGISTRY_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"providers": merged}, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, PROVIDER_REGISTRY_PATH)
-    try:
-        os.chmod(PROVIDER_REGISTRY_PATH, 0o644)
-    except OSError:
-        pass
+    _write_provider_registry(merged)
     return len(merged)
 
 
@@ -4134,15 +4227,9 @@ def merge_registry_entry(registry, pid, label, base_url, models, api_mode=None):
 def _write_provider_registry(providers):
     """Atomic write of the local provider registry (name -> entry map)."""
     os.makedirs(MR_HOME, exist_ok=True)
-    tmp = PROVIDER_REGISTRY_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"providers": providers}, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, PROVIDER_REGISTRY_PATH)
-    try:
-        os.chmod(PROVIDER_REGISTRY_PATH, 0o644)
-    except OSError:
-        pass
+    _atomic_replace_text(PROVIDER_REGISTRY_PATH,
+                         json.dumps({"providers": providers}, indent=2) + "\n",
+                         0o644)
 
 
 def read_presets_pack():
@@ -4966,15 +5053,13 @@ def cmd_update(check_only=False, force=False):
                 shutil.copy2(dst, "%s.bak-%s-%s" % (dst, __version__, stamp))
             except OSError:
                 pass
-        tmp = dst + ".tmp-update"
-        with open(tmp, "wb") as f:
-            f.write(data)
+        mode = 0o644
         if os.path.exists(dst):
             try:
-                os.chmod(tmp, os.stat(dst).st_mode & 0o777)
+                mode = os.stat(dst).st_mode & 0o777
             except OSError:
                 pass
-        os.replace(tmp, dst)
+        _atomic_replace_text_bytes(dst, data, mode)
         print("  wrote %s" % dst)
     asset = os.path.join(MR_HOME, "bridges", "zcode-identity.json")
     if not os.path.exists(asset):
@@ -5072,8 +5157,9 @@ def cmd_add(argv):
 
 def main():
     os.makedirs(MR_HOME, exist_ok=True)
-    if not os.path.exists(ROWS_PATH):
-        write_rows([])
+    with rows_write_lock():
+        if not os.path.exists(ROWS_PATH):
+            write_rows([])
     args = sys.argv[1:]
     if args and args[0].lower() in ("-h", "--help", "-help", "help"):
         print(usage())
@@ -5264,11 +5350,7 @@ def main():
             merge_registry_entry(registry, pid, label, base_url, spec["models"],
                                  spec.get("api_mode"))
             try:
-                tmp = PROVIDER_REGISTRY_PATH + ".tmp"
-                with open(tmp, "w") as f:
-                    json.dump({"providers": registry}, f, indent=2)
-                    f.write("\n")
-                os.replace(tmp, PROVIDER_REGISTRY_PATH)
+                _write_provider_registry(registry)
                 print("  remembered in provider-registry.json as %r" % pid)
             except OSError:
                 pass

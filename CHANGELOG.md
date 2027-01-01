@@ -12,6 +12,52 @@ OpenAI-compatible request/response shape, the endpoint, or the install command);
 for backward-compatible features (new providers, classes, dashboard capability, CLI verbs);
 **PATCH** for fixes only.
 
+## [1.12.1] — 2027-01-01
+
+Fixes from the v1.12.0 end-to-end audit: concurrent `minimalrouter add`
+processes could lose a row, a wrong-typed `/v1/messages` image block answered
+500 instead of 400, and the connect page's "Verified runs" table is corrected
+to the commands and evidence that actually ran.
+
+### Fixed
+
+- **Concurrent `minimalrouter add` processes no longer lose rows (audit
+  F-A1).** `write_rows()` wrote through ONE fixed `rows.json.tmp` and
+  `ROW_LOCK` is a `threading.Lock` (process-local), so two CLI adds running at
+  once collided — measured: 5/8 two-process trials lost a row, 6-way kept 4/6
+  with `FileNotFoundError` on the shared temp. Every row/registry/oauth write
+  now goes through a unique `mkstemp` temp + `os.replace` (`_atomic_write_core`),
+  and all rows.json read-modify-write sites (add, remove, disable, the startup
+  seed) run under `rows_write_lock()` — the existing thread lock plus a
+  cross-process sidecar lock (`flock` on POSIX, `msvcrt.locking` on Windows)
+  on `rows.json.lock`. 6 concurrent CLI adds now land all 6 rows.
+- **`/v1/messages` with a non-object image `source` is a 400 (audit F-A6).**
+  The Anthropic shim read `source` with `.get()` without a type check; an
+  integer source raised `AttributeError` through to a 500. The converter now
+  refuses it with `image block 'source' must be an object`.
+- **`oauth add` registry writes now chmod 0o644 (audit F-A4).** The inline
+  registry writer skipped the mode; it goes through `_write_provider_registry`
+  like every other registry write.
+- **`minimalrouter add` docstring says `<base-url>`** (audit F-A5), and the
+  README's `add` row lists `--keyless`.
+
+### Docs
+
+- **`docs/connect.md` "Verified runs" corrected (audit F-A2).** The Hermes row
+  cited `-m openai/gpt-oss-20b`, which was refused upstream both times it was
+  tried (the printed OK came from a fallback); the verified command is
+  `-m kilo-auto/free` (router log `OK kilo-auto/free via kilocode-kilo-auto-free
+  stream 31.8s`, state.db billing row at `127.0.0.1:8790`). The Claude Code row
+  cited a router-log `OK` line the `/v1/messages` path never writes; its
+  evidence is the pool request counter (`total_req` 27 → 28).
+
+### Tests
+
+- `TestV1121ConcurrencyAndShim` (5 tests): 6 concurrent CLI `add` processes
+  keep every row; 6 processes × 60 locked read-modify-writes lose no update;
+  unique-temp mechanics; `/v1/messages` image source 400; registry write mode
+  0o644. 344 tests (264 core + 80 dashboard).
+
 ## [1.12.0] — 2026-12-31
 
 Terminal parity and a connect page: add a row without the board, type `mr`

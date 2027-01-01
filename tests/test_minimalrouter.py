@@ -4394,3 +4394,179 @@ class TestV1120AddCli(unittest.TestCase):
             disk = json.load(f)
         self.assertEqual([r["model"] for r in disk], ["m-a", "m-b"])
         self.assertIn(".minimalrouter/rows.json", p.stdout)
+
+
+class TestV1121ConcurrencyAndShim(unittest.TestCase):
+    """1.12.1: audit F-A1 concurrency fix, F-A6 image-block 400, F-A4 chmod.
+
+    F-A1 (audit 2027-01-01): write_rows used ONE fixed rows.json.tmp and
+    ROW_LOCK is process-local, so two concurrent `minimalrouter add`
+    processes collided: 5/8 trials lost a row, 6-way kept 4/6 with
+    FileNotFoundError on rows.json.tmp. Fix: mkstemp unique temp (so no
+    two writers share a name) PLUS a cross-process flock sidecar lock
+    around the rows read-modify-write. These tests bite the defect:
+    the multi-process gate must NOT lose rows.
+    """
+
+    def _make_up(self):
+        """A loopback OpenAI-shaped upstream that advertises 1 model and
+        answers any completion. Every child gets its own name via --name."""
+        class Up(BaseHTTPRequestHandler):
+            def _reply(self, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self._reply({"data": [{"id": "m-a"}]})
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(ln)
+                self._reply({"choices": [{"message": {
+                    "role": "assistant", "content": "OK"}}],
+                    "usage": {"completion_tokens": 1}})
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Up)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, srv.server_address[1]
+
+    def test_concurrent_cli_add_processes_never_lose_a_row(self):
+        """F-A1 gate: 6 concurrent CLI adds must all land (pre-fix: 5/8 of
+        two-process trials dropped a row; 6-way kept 4/6)."""
+        tmp = tempfile.TemporaryDirectory()
+        home = tmp.name
+        srv, port = self._make_up()
+        try:
+            env = dict(os.environ, HOME=home)
+            procs = [subprocess.Popen(
+                [sys.executable, str(ENGINE), "add",
+                 "http://127.0.0.1:%d/v1" % port, "--key", "K",
+                 "--model", "m-a", "--name", "row-%d" % i],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env=env, cwd=home) for i in range(6)]
+            outs = [p.communicate(timeout=180) for p in procs]
+            rc = [p.returncode for p in procs]
+            with open(os.path.join(home, ".minimalrouter", "rows.json")) as f:
+                disk = json.load(f)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            tmp.cleanup()
+        bad = [(i, rc[i], outs[i][1][-200:]) for i in range(6) if rc[i] != 0]
+        self.assertEqual(bad, [], "every add must exit 0: %r" % (bad,))
+        names = sorted(r["name"] for r in disk)
+        self.assertEqual(names, ["row-%d" % i for i in range(6)],
+                         "F-A1: concurrent adds lost rows: %r" % (names,))
+
+    def test_messages_image_source_wrong_type_is_400_not_500(self):
+        """F-A6: a wrong-typed image block source returned 500 AttributeError
+        ('int' object has no attribute 'get') instead of a 400."""
+        import http.client
+        tmp = tempfile.TemporaryDirectory()
+        rows = os.path.join(tmp.name, "rows.json")
+        with open(rows, "w") as f:
+            json.dump([{"name": "r1", "base": "https://x1/v1",
+                        "model": "m1", "key": "K"}], f)
+        saved = (mr.ROWS_PATH, mr.OAUTH_PROFILES_PATH, mr.OAUTH_PATH)
+        mr.ROWS_PATH = rows
+        mr.OAUTH_PROFILES_PATH = os.path.join(tmp.name, "none.json")
+        mr.OAUTH_PATH = os.path.join(tmp.name, "none2.json")
+        srv = HTTPServer(("127.0.0.1", 0), mr.Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.request("POST", "/v1/messages", body=json.dumps({
+                "model": "m1", "max_tokens": 40,
+                "messages": [{"role": "user", "content": [
+                    {"type": "image", "source": 5}]}]}),
+                headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            body = r.read()
+            c.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            (mr.ROWS_PATH, mr.OAUTH_PROFILES_PATH, mr.OAUTH_PATH) = saved
+            tmp.cleanup()
+        self.assertEqual(r.status, 400, body[:200])
+        self.assertIn(b"source", body)
+
+    def test_registry_write_is_group_world_readable_644(self):
+        """F-A4: the oauth-add registry path skipped chmod (live registry
+        0o664). Every registry write lands 0o644."""
+        tmp = tempfile.TemporaryDirectory()
+        saved = mr.PROVIDER_REGISTRY_PATH
+        mr.PROVIDER_REGISTRY_PATH = os.path.join(tmp.name, "provider-registry.json")
+        try:
+            mr._write_provider_registry({"p": {"label": "P",
+                                               "base_url": "https://p/v1"}})
+            mode = os.stat(mr.PROVIDER_REGISTRY_PATH).st_mode & 0o777
+        finally:
+            mr.PROVIDER_REGISTRY_PATH = saved
+            tmp.cleanup()
+        self.assertEqual(mode, 0o644, oct(mode))
+
+    def test_atomic_replace_leaves_no_fixed_tmp_and_keeps_content(self):
+        """F-A1 mechanics: _atomic_replace_text uses a unique mkstemp temp and
+        leaves no fixed <path>.tmp behind; the data is intact."""
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            p = os.path.join(tmp.name, "x.json")
+            mr._atomic_replace_text(p, "hello", 0o600)
+            mr._atomic_replace_text(p, "world", 0o600)
+            with open(p) as f:
+                self.assertEqual(f.read(), "world")
+            self.assertFalse(os.path.exists(p + ".tmp"))
+            leftovers = [n for n in os.listdir(tmp.name)
+                         if n.startswith("x.json_") and n.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+        finally:
+            tmp.cleanup()
+
+    def test_cross_process_lock_serializes_rows_writes(self):
+        """F-A1 lock: the sidecar lock makes two processes' read-modify-write
+        atomic — no lost update."""
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            p = os.path.join(tmp.name, "rows.json")
+            with open(p, "w") as f:
+                json.dump([], f)
+            script = (
+                "import importlib.util\n"
+                "spec = importlib.util.spec_from_file_location('mr', __ENGINE__)\n"
+                "mr = importlib.util.module_from_spec(spec); spec.loader.exec_module(mr)\n"
+                "mr.ROWS_PATH = __ROWS__\n"
+                "for i in range(60):\n"
+                "    with mr.rows_write_lock():\n"
+                "        rows = mr.read_rows()\n"
+                "        rows.append({'name': __NAME__,'base':'b','model':'m','key':'k'})\n"
+                "        mr.write_rows(rows)\n"
+            )
+            env = dict(os.environ)
+            procs = []
+            for name in ("a", "b", "c", "d", "e", "f"):
+                code = (script.replace("__ENGINE__", repr(str(ENGINE)))
+                        .replace("__ROWS__", repr(p))
+                        .replace("__NAME__", repr(name)))
+                procs.append(subprocess.Popen(
+                    [sys.executable, "-c", code],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, env=env))
+            outs = [pr.communicate(timeout=180) for pr in procs]
+            with open(p) as f:
+                disk = json.load(f)
+        finally:
+            tmp.cleanup()
+        for i, pr in enumerate(procs):
+            self.assertEqual(pr.returncode, 0, outs[i][1][-500:])
+        self.assertEqual(len(disk), 360,
+                         "F-A1 lock: lost updates under cross-process contention: %d"
+                         % len(disk))
