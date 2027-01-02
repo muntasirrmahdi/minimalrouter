@@ -12,7 +12,8 @@
       "authorize_url": "https://api.kilo.ai/api/device-auth/codes",
       "token_url": "https://api.kilo.ai/api/device-auth/codes",
       "poll_method": "GET",
-      "note": "Free models also work with NO auth as a plain row: base https://api.kilo.ai/api/openrouter, model kilo-auto/free. Alt gateway: https://ai-gateway.kilo.ai/api/v1 (also verified)."
+      "note": "Free models also work with NO auth as a plain row: base https://api.kilo.ai/api/openrouter, model kilo-auto/free. Alt gateway: https://ai-gateway.kilo.ai/api/v1 (also verified).",
+      "poll_id_field": "code"
     },
     "omnirush": {
       "label": "OmniRush",

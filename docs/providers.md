@@ -107,13 +107,20 @@ never written into `rows.json`.
 | `chat_path` | per-row chat path override when the base already carries a path |
 | `headers` | extra headers; `{token}` replaced at request time |
 | `authorize_body` / `token_body` | extra JSON; `{device_code}` / `{refresh_token}` substituted |
-| `poll_method` | `POST` (default) or `GET` (appends `/<device_code>`) |
+| `poll_method` | `POST` (default) or `GET` (appends `/<poll id>`) |
+| `poll_id_field` | flow field used as the poll id: `device_code` (default) or e.g. `code` (Kilo's poll takes `code`; its `device_code` answers 410) |
 | form-encoded variants | `authorize_form`, `token_form`, `token_headers`, `refresh_headers`, `refresh_body` |
 | `client_secret_mode` | `random_hex` mints a client bearer that must match between init and poll |
 
 Poll contract: pending answers (202/400/401/409/428 with pending codes) keep waiting;
-credentials may arrive as `access_token`, `token`, `session_token` or `api_key`,
-possibly wrapped in `data`. Refresh contract: rotating refresh tokens are persisted
+terminal answers stop the loop immediately even when they arrive as an HTTP error
+(410/403 with `{"status":"expired"|"denied"}`, or the codes `access_denied`,
+`denied`, `expired`, `expired_token`, `invalid_grant`); credentials may arrive as
+`access_token`, `token`, `session_token` or `api_key`, possibly wrapped in `data`.
+Expiry: `expires_in`/`expiresAt` when the answer states one, else the token's own
+JWT `exp` claim (decoded without verification); a JWT with no `exp` claim is
+non-expiring and stored as `expires_at: 0`; only a non-JWT opaque token keeps the
+conservative one-hour guess. Refresh contract: rotating refresh tokens are persisted
 atomically; mirror a rotated pair back to any other consumer of the same account
 (the vendor CLI) or its next refresh signs the user out.
 

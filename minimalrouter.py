@@ -64,6 +64,7 @@ probe progress. Enabled rows are probed at boot and every
 MINIMALROUTER_PROBE_INTERVAL seconds (default 600; 0 = boot probe only).
 """
 import ast
+import base64
 import json
 import os
 import random
@@ -90,7 +91,7 @@ except ImportError:  # platform without curses -> main() degrades to serve
 # CHANGELOG and the git tag all derive from this one line. MAJOR.MINOR.PATCH per
 # semver.org: MAJOR on a breaking client contract, MINOR on backward-compatible
 # features, PATCH on fixes.
-__version__ = "1.13.0"
+__version__ = "1.13.1"
 
 HOME = os.path.expanduser("~")
 MR_HOME = os.path.join(HOME, ".minimalrouter")
@@ -618,6 +619,36 @@ def token_live(rec):
         return False
     exp = float(rec.get("expires_at", 0) or 0)
     return exp <= 0 or exp > time.time()
+
+
+def jwt_expiry(token):
+    """Epoch seconds from a JWT's own `exp` claim.
+
+    Returns None when the string is not a decodable JWT (the caller keeps its
+    fallback), 0 when it IS a JWT that carries no exp claim (non-expiring held
+    credential — the zcode convention token_live() already follows for
+    expires_at 0), else the exp epoch. The claims section is decoded WITHOUT
+    signature verification — this only answers "when does the token itself
+    say it dies", never "is it authentic". Providers that mint long-lived JWTs
+    (kilocode's 5-year login tokens) state no expires_in in the poll answer;
+    a fabricated one-hour expiry would report a live token dead everywhere.
+    """
+    try:
+        claims = str(token).split(".")[1]
+    except (IndexError, AttributeError):
+        return None
+    try:
+        pad = "=" * (-len(claims) % 4)
+        d = json.loads(base64.urlsafe_b64decode(claims + pad).decode("utf-8"))
+    except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    try:
+        exp = float(d.get("exp") or 0)
+    except (TypeError, ValueError):
+        return None
+    return exp if exp > 0 else 0
 
 
 def oauth_rows(auth=None, profiles=None):
@@ -3239,6 +3270,7 @@ def oauth_start(provider):
             spec = read_oauth_profiles().get(provider, {})
             url = _origin(spec.get("authorize_url", "")) + url
         return {"device_code": d.get("device_code") or d.get("code"),
+                "code": d.get("code") or d.get("device_code") or "",
                 "user_code": d.get("user_code") or d.get("code", ""),
                 "url": url,
                 "interval": d.get("interval", 5), "expires": d.get("expires_in", 600)}
@@ -3261,8 +3293,15 @@ def oauth_poll(provider, flow):
     deadline = time.time() + float(flow.get("expires", 600))
     poll_url = spec.get("token_url", "")
     method = spec.get("poll_method", "POST").upper()
+    # The id that goes in the poll. Some providers return BOTH a `device_code`
+    # and a `code` in the authorize answer, and only ONE of them is accepted by
+    # the poll endpoint: Kilo's poll takes `code` (202 pending) while its
+    # `device_code` answers 410 expired — so polling the wrong field loses an
+    # approval the user already gave. A profile names the flow field with
+    # `poll_id_field`; the default stays `device_code`.
+    poll_id = flow.get(spec.get("poll_id_field") or "device_code") or flow["device_code"]
     body = _render_body(spec.get("token_body") or
-                        {"device_code": flow["device_code"]}, flow["device_code"])
+                        {"device_code": poll_id}, poll_id)
     interval = float(flow.get("interval", 5) or 5)
     last_msg = ""
     while time.time() < deadline:
@@ -3275,18 +3314,29 @@ def oauth_poll(provider, flow):
                 # others expose a bare poll path and expect the code appended (kilocode).
                 if "{device_code}" in poll_url:
                     url = poll_url.replace("{device_code}",
-                                           urllib.parse.quote(flow["device_code"], safe=""))
+                                           urllib.parse.quote(poll_id, safe=""))
                 else:
                     url = poll_url.rstrip("/") + "/" + urllib.parse.quote(
-                        flow["device_code"], safe="")
+                        poll_id, safe="")
                 hdrs = {"User-Agent": UA, "Accept": "application/json"}
                 secret = FLOW_SECRETS.get(provider)
                 if secret:
                     hdrs["Authorization"] = "Bearer " + secret
                 req = urllib.request.Request(url, headers=hdrs)
-                with urllib.request.urlopen(req, timeout=30) as r:
-                    status = r.status
-                    d = json.loads(r.read() or b"{}")
+                try:
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        status = r.status
+                        d = json.loads(r.read() or b"{}")
+                except urllib.error.HTTPError as e:
+                    # A terminal answer (410 expired, 403 denied) arrives AS an
+                    # HTTPError; swallowing it as a transport hiccup loops the
+                    # whole deadline and dies with a useless stack-trace message.
+                    # Treat the body as the poll answer it is.
+                    status = e.code
+                    try:
+                        d = json.loads(e.read() or b"{}")
+                    except Exception:
+                        d = {}
                 if isinstance(d.get("data"), dict):  # nested token/pending payload
                     d = dict(d["data"], **{k: v for k, v in d.items() if k != "data"})
                     if not d.get("access_token") and d.get("token"):
@@ -3326,7 +3376,14 @@ def oauth_poll(provider, flow):
                 ea = float(d["expiresAt"])
                 out["expires_at"] = ea / 1000.0 if ea > 1e12 else ea
             else:
-                out["expires_at"] = time.time() + 3600
+                # No expiry in the answer. Ask the credential itself: a JWT's
+                # own exp claim is authoritative (kilocode's login tokens are
+                # 5-year JWTs and this answer carries no expires_in), a JWT
+                # with no exp claim never expires (zcode), and only a
+                # non-JWT opaque token keeps the conservative one-hour guess.
+                exp = jwt_expiry(access)
+                out["expires_at"] = (exp if exp is not None
+                                     else time.time() + 3600)
             for k in ("org_id", "organization_id"):
                 if d.get(k):
                     out["org_id"] = d[k]
@@ -3345,11 +3402,15 @@ def oauth_poll(provider, flow):
                 interval = float(bump)
             continue
 
-        if code in ("access_denied", "expired_token", "invalid_grant",
-                    "invalid_request", "unauthorized"):
-            raise RuntimeError(error_message(d, code))
+        if code in ("access_denied", "denied", "expired", "expired_token",
+                    "invalid_grant", "invalid_request", "unauthorized"):
+            raise RuntimeError(error_message(d, code) if d.get("error") or
+                               d.get("error_description") else
+                               "%s — start a new sign-in" % code)
         if status in (202, 204, 409, 428):
             continue
+        if status == 410:  # Gone — the code is spent; polling again cannot win
+            raise RuntimeError(error_message(d, "expired — start a new sign-in"))
         if status >= 500:
             last_msg = "server error %d" % status
             continue
@@ -5628,6 +5689,8 @@ def main():
                 spec["api_mode"] = api_mode
             if entry.get("poll_method"):
                 spec["poll_method"] = entry["poll_method"]
+            if entry.get("poll_id_field"):
+                spec["poll_id_field"] = entry["poll_id_field"]
             for k in ("token_body", "authorize_body", "headers",
                       "authorize_form", "token_form", "token_headers",
                       "refresh_headers", "refresh_body"):

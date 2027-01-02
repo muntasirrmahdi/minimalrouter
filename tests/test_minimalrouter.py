@@ -6,8 +6,10 @@ Sabotage check (a regression test must fail pre-fix):
 
 Regression tests carry the defect id they bite (D1-D4, full audit 2026-11-19).
 """
+import base64
 import importlib.util
 import email.message
+import io
 import json
 import os
 import socket
@@ -4040,6 +4042,204 @@ class TestV1104RefreshLog(unittest.TestCase):
         finally:
             for a, v in saved.items():
                 setattr(mr, a, v)
+
+
+class TestV1131DeviceFlowFixes(unittest.TestCase):
+    """1.13.1: GET-poll fixes — profile-named poll id (Kilo polls `code`, not
+    `device_code`), terminal HTTP errors stop the loop immediately, and a
+    credential's OWN JWT exp claim decides expiry instead of a fabricated hour.
+
+    Sabotage proof: pre-1.13.1 these FAIL — the engine polled `device_code`
+    (410 → swallowed as a transport hiccup → looped the whole deadline), and
+    stamped expires_at = now + 3600 on a token that is valid for years.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = self._tmp.name
+        self._saved = {a: getattr(mr, a) for a in
+                       ("MR_HOME", "OAUTH_PATH", "OAUTH_PROFILES_PATH",
+                        "LOG_PATH", "FLOW_SECRETS")}
+        mr.MR_HOME = self.home
+        mr.OAUTH_PATH = os.path.join(self.home, "oauth.json")
+        mr.OAUTH_PROFILES_PATH = os.path.join(self.home, "oauth-providers.json")
+        mr.LOG_PATH = os.path.join(self.home, "minimalrouter.log")
+
+    def tearDown(self):
+        for a, v in self._saved.items():
+            setattr(mr, a, v)
+        self._tmp.cleanup()
+
+    def _profile(self, pid="kilo", **extra):
+        spec = {"label": "Kilo", "base_url": "https://api.example/v1",
+                "models": ["m"], "token_url": "https://api.example/device-auth/codes",
+                "poll_method": "GET"}
+        spec.update(extra)
+        with open(mr.OAUTH_PROFILES_PATH, "w") as f:
+            json.dump({"profiles": {pid: spec}}, f)
+        return spec
+
+    def _flow(self, **extra):
+        flow = {"device_code": "device-code-AAA", "code": "code-BBB",
+                "url": "https://api.example/verify", "user_code": "uc",
+                "interval": 0.01, "expires": 30}
+        flow.update(extra)
+        return flow
+
+    def _jwt(self, claims):
+        def part(d):
+            raw = json.dumps(d).encode()
+            return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        return part({"alg": "none", "typ": "JWT"}) + "." + part(claims) + ".sig"
+
+    @staticmethod
+    def _resp(status, payload):
+        body = json.dumps(payload).encode()
+
+        class R:
+            def __init__(self):
+                self.status = status
+
+            def read(self):
+                return body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        return R()
+
+    def test_get_poll_uses_the_profiles_poll_id_field(self):
+        """Kilo: the poll endpoint takes `code`; `device_code` answers 410."""
+        self._profile(poll_id_field="code")
+        seen = []
+        token = "tok-" + "x" * 20
+
+        def fake_urlopen(req, timeout=30):
+            seen.append(getattr(req, "full_url", str(req)))
+            if len(seen) == 1:
+                return self._resp(202, {"status": "pending"})
+            return self._resp(200, {"status": "approved", "token": token})
+        old = mr.urllib.request.urlopen
+        mr.urllib.request.urlopen = fake_urlopen
+        try:
+            out = mr.oauth_poll("kilo", self._flow())
+        finally:
+            mr.urllib.request.urlopen = old
+        self.assertIn("code-BBB", seen[0], "poll must carry the profile-named id")
+        self.assertNotIn("device-code-AAA", seen[0])
+        self.assertEqual(out["access_token"], token)
+
+    def test_default_poll_id_stays_device_code(self):
+        """A profile with no poll_id_field keeps the RFC 8628 default."""
+        self._profile()
+        seen = []
+
+        def fake_urlopen(req, timeout=30):
+            seen.append(getattr(req, "full_url", str(req)))
+            return self._resp(200, {"access_token": "t"})
+        old = mr.urllib.request.urlopen
+        mr.urllib.request.urlopen = fake_urlopen
+        try:
+            mr.oauth_poll("kilo", self._flow())
+        finally:
+            mr.urllib.request.urlopen = old
+        self.assertIn("device-code-AAA", seen[0])
+
+    def test_http_410_stops_the_loop_immediately(self):
+        """A 410 must raise at the first poll — never loop the whole deadline."""
+        self._profile(poll_id_field="code")
+        calls = {"n": 0}
+
+        def fake_urlopen(req, timeout=30):
+            calls["n"] += 1
+            raise urllib.error.HTTPError(
+                getattr(req, "full_url", str(req)), 410, "Gone", {},
+                io.BytesIO(b'{"status":"expired"}'))
+        old = mr.urllib.request.urlopen
+        mr.urllib.request.urlopen = fake_urlopen
+        started = time.time()
+        try:
+            with self.assertRaises(RuntimeError) as cm:
+                mr.oauth_poll("kilo", self._flow(expires=5))
+        finally:
+            mr.urllib.request.urlopen = old
+        self.assertLess(time.time() - started, 5,
+                        "410 must not burn the deadline")
+        self.assertEqual(calls["n"], 1, "one 410 and done")
+        self.assertIn("expired", str(cm.exception).lower())
+
+    def test_http_403_denied_stops_the_loop_immediately(self):
+        self._profile(poll_id_field="code")
+
+        def fake_urlopen(req, timeout=30):
+            raise urllib.error.HTTPError(
+                getattr(req, "full_url", str(req)), 403, "Forbidden", {},
+                io.BytesIO(b'{"status":"denied"}'))
+        old = mr.urllib.request.urlopen
+        mr.urllib.request.urlopen = fake_urlopen
+        try:
+            with self.assertRaises(RuntimeError) as cm:
+                mr.oauth_poll("kilo", self._flow(expires=5))
+        finally:
+            mr.urllib.request.urlopen = old
+        self.assertIn("denied", str(cm.exception).lower())
+
+    def test_jwt_token_stores_its_own_expiry(self):
+        """A JWT credential with an exp claim must be stored with that exp."""
+        self._profile(poll_id_field="code")
+        exp = time.time() + 5 * 365 * 24 * 3600
+        jwt_tok = self._jwt({"sub": "u1", "exp": int(exp)})
+
+        def fake_urlopen(req, timeout=30):
+            return self._resp(200, {"status": "approved", "token": jwt_tok})
+        old = mr.urllib.request.urlopen
+        mr.urllib.request.urlopen = fake_urlopen
+        try:
+            out = mr.oauth_poll("kilo", self._flow())
+        finally:
+            mr.urllib.request.urlopen = old
+        self.assertAlmostEqual(out["expires_at"], exp, delta=5,
+                               msg="fabricated +1h expiry would fail here")
+        self.assertTrue(mr.token_live(out))
+
+    def test_jwt_without_exp_claim_is_non_expiring(self):
+        """zcode convention: a JWT with no exp claim never expires (expires_at 0)."""
+        self._profile(poll_id_field="code")
+        jwt_tok = self._jwt({"sub": "u1"})
+
+        def fake_urlopen(req, timeout=30):
+            return self._resp(200, {"status": "approved", "token": jwt_tok})
+        old = mr.urllib.request.urlopen
+        mr.urllib.request.urlopen = fake_urlopen
+        try:
+            out = mr.oauth_poll("kilo", self._flow())
+        finally:
+            mr.urllib.request.urlopen = old
+        self.assertEqual(out["expires_at"], 0)
+        self.assertTrue(mr.token_live(out))
+
+    def test_opaque_token_keeps_the_conservative_one_hour(self):
+        """A non-JWT credential keeps the +3600 fallback."""
+        self._profile(poll_id_field="code")
+
+        def fake_urlopen(req, timeout=30):
+            return self._resp(200, {"access_token": "opaque-" + "x" * 30})
+        old = mr.urllib.request.urlopen
+        mr.urllib.request.urlopen = fake_urlopen
+        try:
+            out = mr.oauth_poll("kilo", self._flow())
+        finally:
+            mr.urllib.request.urlopen = old
+        self.assertAlmostEqual(out["expires_at"], time.time() + 3600, delta=30)
+
+    def test_jwt_expiry_helper(self):
+        exp = int(time.time()) + 1000
+        self.assertAlmostEqual(mr.jwt_expiry(self._jwt({"exp": exp})), float(exp))
+        self.assertEqual(mr.jwt_expiry(self._jwt({"sub": "no-exp"})), 0)
+        self.assertIsNone(mr.jwt_expiry("opaque-token"))
+        self.assertIsNone(mr.jwt_expiry("a.b"))  # undecodable claims → not a JWT
 
 
 class TestV1110PresetsPack(unittest.TestCase):

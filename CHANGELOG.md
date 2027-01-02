@@ -12,6 +12,40 @@ OpenAI-compatible request/response shape, the endpoint, or the install command);
 for backward-compatible features (new providers, classes, dashboard capability, CLI verbs);
 **PATCH** for fixes only.
 
+## [1.13.1] — 2027-01-02
+
+Fixes the device-login poll loop. Kilo Code's device flow answers with BOTH a
+`code` and a `device_code`, and only `code` is accepted by the poll endpoint —
+polling `device_code` gets `410 Gone`, which the GET branch swallowed as a
+transport hiccup, looping the whole 10-minute deadline and then reporting the
+raw HTTP error. Two approvals were lost this way; a third would have been too.
+
+### Fixed
+
+- **Profile-controlled poll id (`poll_id_field`).** The id that goes in the poll
+  is now named by the profile (default stays `device_code`); Kilo's profile
+  carries `poll_id_field: "code"`, matching what `GET /api/device-auth/codes/{code}`
+  actually accepts (202 pending → 200 `{status:"approved", token}`).
+- **A terminal answer on the GET poll stops the loop immediately.** A `410`/`403`
+  that arrives as an HTTP error is now parsed as the poll answer it is: `expired`
+  and `denied` (plus a bare 410) raise at the first answer instead of burning the
+  deadline, and the error message names the state.
+- **A credential's own JWT `exp` claim decides expiry.** When the answer states
+  no `expires_in`/`expiresAt`, the engine now decodes the token's JWT claims
+  (no signature verification, expiry read only): an `exp` claim is stored as-is
+  (Kilo's login tokens are ~5-year JWTs), a JWT with no `exp` claim stores
+  `expires_at: 0` and never expires (the zcode convention), and only a non-JWT
+  opaque token keeps the conservative one-hour fallback — instead of stamping
+  `now + 3600` on a five-year token and reporting it dead an hour later.
+- **`oauth add` carries `poll_id_field`** from the registry entry into the profile,
+  so a fresh add of a curated tool keeps the flow's real poll id.
+- `docs/providers.md`: the profile table documents `poll_id_field`, the poll
+  contract documents terminal answers and JWT-expiry resolution.
+
+Tests: `TestV1131DeviceFlowFixes` (8) — poll id naming, default preservation,
+410/403 fast-stop (timed), JWT exp, no-exp JWT, opaque fallback, helper edges.
+364 tests both lanes; sabotage run against the pre-1.13.1 engine fails 5 + 1 error.
+
 ## [1.13.0] — 2027-01-02
 
 Adds the inbound OpenAI Responses wire. Codex CLI's configuration accepts only
