@@ -33,10 +33,11 @@ raw HTTP error. Two approvals were lost this way; a third would have been too.
 - **A credential's own JWT `exp` claim decides expiry.** When the answer states
   no `expires_in`/`expiresAt`, the engine now decodes the token's JWT claims
   (no signature verification, expiry read only): an `exp` claim is stored as-is
-  (Kilo's login tokens are ~5-year JWTs), a JWT with no `exp` claim stores
-  `expires_at: 0` and never expires (the zcode convention), and only a non-JWT
-  opaque token keeps the conservative one-hour fallback — instead of stamping
-  `now + 3600` on a five-year token and reporting it dead an hour later.
+  (Kilo's login tokens are 30-day JWTs — measured 2027-01-02: iat->exp 2,592,000 s),
+  a JWT with no `exp` claim stores `expires_at: 0` and never expires (the zcode
+  convention), and only a non-JWT opaque token keeps the conservative one-hour
+  fallback — instead of stamping `now + 3600` and reporting a live token dead an
+  hour later.
 - **`oauth add` carries `poll_id_field`** from the registry entry into the profile,
   so a fresh add of a curated tool keeps the flow's real poll id.
 - `docs/providers.md`: the profile table documents `poll_id_field`, the poll

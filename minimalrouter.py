@@ -630,8 +630,9 @@ def jwt_expiry(token):
     expires_at 0), else the exp epoch. The claims section is decoded WITHOUT
     signature verification — this only answers "when does the token itself
     say it dies", never "is it authentic". Providers that mint long-lived JWTs
-    (kilocode's 5-year login tokens) state no expires_in in the poll answer;
-    a fabricated one-hour expiry would report a live token dead everywhere.
+    (kilocode's login tokens — 30 days, measured 2027-01-02) state no
+    expires_in in the poll answer; a fabricated one-hour expiry would report
+    a live token dead everywhere.
     """
     try:
         claims = str(token).split(".")[1]
@@ -3378,8 +3379,8 @@ def oauth_poll(provider, flow):
             else:
                 # No expiry in the answer. Ask the credential itself: a JWT's
                 # own exp claim is authoritative (kilocode's login tokens are
-                # 5-year JWTs and this answer carries no expires_in), a JWT
-                # with no exp claim never expires (zcode), and only a
+                # 30-day JWTs, measured, and this answer carries no expires_in),
+                # a JWT with no exp claim never expires (zcode), and only a
                 # non-JWT opaque token keeps the conservative one-hour guess.
                 exp = jwt_expiry(access)
                 out["expires_at"] = (exp if exp is not None

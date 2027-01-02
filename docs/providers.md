@@ -210,7 +210,7 @@ press `t` to re-test. A successful refresh never implies the route now works.
 | clixad | API | works |
 | nous | OAuth | works — four `:free` models; single-use rotating refresh |
 | zcode | OAuth | works — native translator, no-expiry plan JWT |
-| kilocode profile | OAuth | not connected (no token); 3 models serve keyless-open anyway |
+| kilocode profile | OAuth | connected 2027-01-02 (device flow, 30-day token — exp 2027-02-01; no refresh token); `liquid/lfm-3-1.7b:free` serves via the OAuth row; 3 models also serve keyless-open |
 | dl | — | REMOVED 19 Nov (pool + registry); free tokens client-gated; use the dl CLI |
 | omnirush | OAuth | auth only; `official_client_required`; routable:false |
 | opencode | OAuth | sidelined; free tier client-locked |
